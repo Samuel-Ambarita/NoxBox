@@ -1,4 +1,3 @@
-```kotlin
 package com.noxbox.vault
 
 import android.content.ClipData
@@ -534,4 +533,3 @@ fun NoxBoxScreen(
         )
     }
 }
-```
