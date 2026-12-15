@@ -27,7 +27,12 @@ jobs:
         run: |
           python3 - << 'EOF'
           import pathlib, shutil
-          for folder in ('app/src/main/res/layout', 'app/src/main/res/menu', 'app/src/main/res/navigation'):
+          for folder in (
+              'app/src/main/res/layout',
+              'app/src/main/res/menu',
+              'app/src/main/res/navigation',
+              'app/src/main/res/xml',
+          ):
               p = pathlib.Path(folder)
               if p.exists():
                   shutil.rmtree(p)
