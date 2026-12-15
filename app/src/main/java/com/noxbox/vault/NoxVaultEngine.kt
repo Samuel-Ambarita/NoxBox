@@ -2,6 +2,7 @@ package com.noxbox.vault
 
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.util.Base64
@@ -15,6 +16,9 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.security.SecureRandom
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -28,9 +32,10 @@ import javax.crypto.spec.SecretKeySpec
  * NoxBox Vault Engine
  * - Penyimpanan persisten di /storage/emulated/0/NoxBox_Vault/ (aman saat uninstall) + .nomedia
  * - Terpisah per game (CoC & Hay Day)
- * - Enkripsi AES-256-GCM per-akun + opsi "Ingat Password" di Android Keystore
- * - Auto Player Tag (#...) dari higher_env3 & lower_env3 + Deteksi Duplikat
- * - Multi-Clone (userId 0, 1, 2, ...), Clean Clone, Rename sinkron, Global Search
+ * - Enkripsi AES-256-GCM per-akun + opsi "Ingat Password" & Default Vault Password di Android Keystore
+ * - Auto Player Tag (#...) dari higher_env3 & lower_env3 + Deteksi Duplikat (SC ID & Token)
+ * - Multi-Clone (userId 0, 1, 2, ...): Buka, Edit, Clean, Hapus
+ * - Folder Rename/Hapus, Bulk Move, Ekspor/Impor ZIP Backup & Impor ListFarmToken.csv
  */
 class NoxVaultEngine(
     private val context: Context,
@@ -46,6 +51,7 @@ class NoxVaultEngine(
         private const val PBKDF2_ITERATIONS = 65536
         private const val KEY_LENGTH_BITS = 256
         private const val GCM_TAG_BITS = 128
+        private const val DEFAULT_PWD_KEY = "__noxbox_default_vault_pwd__"
 
         private val SCID_FILES = listOf(
             "com.supercell.id.scid_plugin.ScidPlugin.xml",
@@ -105,6 +111,12 @@ class NoxVaultEngine(
         val existingName: String = ""
     )
 
+    data class CaptureHint(
+        val hasSession: Boolean = false,
+        val suggestedName: String = "",
+        val playerTag: String = ""
+    )
+
     private val localKeyPrefs by lazy {
         val masterKey = MasterKey.Builder(context)
             .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
@@ -118,9 +130,6 @@ class NoxVaultEngine(
         )
     }
 
-    /**
-     * Root persisten di /storage/emulated/0/NoxBox_Vault/ (sejajar folder Android/)
-     */
     fun getVaultRoot(): File {
         val extRoot = Environment.getExternalStorageDirectory()
         val vault = File(extRoot, VAULT_FOLDER_NAME)
@@ -130,17 +139,20 @@ class NoxVaultEngine(
         return vault
     }
 
-    private fun getGameModeRoot(game: TargetGame, mode: AccountMode): File {
-        val dir = File(File(getVaultRoot(), game.dirName), mode.dirName)
+    private fun getGameRoot(game: TargetGame): File {
+        val dir = File(getVaultRoot(), game.dirName)
         if (!dir.exists()) dir.mkdirs()
         return dir
     }
 
-    private fun getClonesConfigFile(game: TargetGame): File {
-        val gameDir = File(getVaultRoot(), game.dirName)
-        if (!gameDir.exists()) gameDir.mkdirs()
-        return File(gameDir, "clones_config.json")
+    private fun getGameModeRoot(game: TargetGame, mode: AccountMode): File {
+        val dir = File(getGameRoot(game), mode.dirName)
+        if (!dir.exists()) dir.mkdirs()
+        return dir
     }
+
+    private fun getClonesConfigFile(game: TargetGame): File =
+        File(getGameRoot(game), "clones_config.json")
 
     // --- Clone Management (Clone 0 = Utama/Capture, Clone 1, 2, ...) ---
 
@@ -181,6 +193,12 @@ class NoxVaultEngine(
         getClonesConfigFile(game).writeText(JSONObject().put("clones", arr).toString(2))
     }
 
+    fun launchClone(game: TargetGame, userId: Int): Result<Unit> = runCatching {
+        val clone = getClones(game).firstOrNull { it.userId == userId }
+        val suffix = if (clone?.activeAccountName?.isNotBlank() == true) " (${clone.activeAccountName})" else ""
+        launchVirtualApp(game.packageName, userId, "${game.label} • C$userId$suffix")
+    }
+
     fun addNewClone(game: TargetGame, customName: String = ""): CloneProfile {
         val current = getClones(game).toMutableList()
         val nextId = (current.maxOfOrNull { it.userId } ?: 0) + 1
@@ -210,6 +228,13 @@ class NoxVaultEngine(
             if (it.userId == userId) it.copy(activeAccountName = "", activePlayerTag = "")
             else it
         }
+        saveClones(game, updated)
+    }
+
+    fun deleteClone(game: TargetGame, userId: Int): Result<Unit> = runCatching {
+        require(userId > 0) { "Clone 0 (Utama) tidak bisa dihapus, gunakan Clean." }
+        cleanClone(game, userId)
+        val updated = getClones(game).filterNot { it.userId == userId }
         saveClones(game, updated)
     }
 
@@ -259,6 +284,21 @@ class NoxVaultEngine(
         return folders + accounts
     }
 
+    fun listAllFolders(game: TargetGame, mode: AccountMode): List<String> {
+        val root = getGameModeRoot(game, mode)
+        val out = mutableListOf("")
+        fun walk(dir: File) {
+            dir.listFiles()?.filter { it.isDirectory && !it.name.startsWith(".") }
+                ?.sortedBy { it.name.lowercase() }
+                ?.forEach { sub ->
+                    out.add(sub.relativeTo(root).path.replace("\\", "/"))
+                    walk(sub)
+                }
+        }
+        walk(root)
+        return out
+    }
+
     fun globalSearch(
         game: TargetGame,
         query: String,
@@ -291,7 +331,7 @@ class NoxVaultEngine(
         return VaultStats(scid + token, scid, token, activeClones)
     }
 
-    // --- Capture dari Clone 0 + Duplicate Check + Auto Player Tag ---
+    // --- Capture dari Clone 0 + Duplicate Check + Auto Player Tag & Hint ---
 
     fun checkDuplicateInVault(game: TargetGame, playerTag: String): DuplicateCheckResult {
         if (playerTag.isBlank()) return DuplicateCheckResult(false)
@@ -304,12 +344,28 @@ class NoxVaultEngine(
         }
     }
 
-    fun readActiveTagFromClone0(game: TargetGame): String {
+    fun readActiveTagFromClone0(game: TargetGame): String =
+        readActiveHintFromClone0(game).playerTag
+
+    fun readActiveHintFromClone0(game: TargetGame): CaptureHint {
         val prefsDir = virtualPrefsDirProvider(game.packageName, 0)
+        if (!prefsDir.exists()) return CaptureHint()
+
+        val hasAnyFile = (SCID_FILES + TOKEN_FILES).distinct().any { File(prefsDir, it).exists() }
+        if (!hasAnyFile) return CaptureHint()
+
         val storageNew = File(prefsDir, "storage_new.xml")
-        if (!storageNew.exists()) return ""
-        val parsed = parsePlaintextTokenXml(storageNew) ?: return ""
-        return computePlayerTag(parsed.first, parsed.second)
+        val tag = if (storageNew.exists()) {
+            parsePlaintextTokenXml(storageNew)?.let { computePlayerTag(it.first, it.second) }.orEmpty()
+        } else ""
+
+        val scidHint = parseScidHint(prefsDir)
+        val suggested = when {
+            scidHint.isNotBlank() -> scidHint
+            tag.isNotBlank() -> "Akun $tag"
+            else -> ""
+        }
+        return CaptureHint(hasSession = true, suggestedName = suggested, playerTag = tag)
     }
 
     fun captureFromClone0(
@@ -331,7 +387,18 @@ class NoxVaultEngine(
 
         val tempBundle = ByteArrayOutputStream()
         var resolvedTag = manualTag.trim().uppercase()
-        var accountType = "SCID_SNAPSHOT"
+        var accountType = if (mode == AccountMode.SC_ID) "SCID_SNAPSHOT" else "TOKEN_ENCRYPTED_SNAPSHOT"
+
+        val storageNew = File(prefsDir, "storage_new.xml")
+        if (storageNew.exists()) {
+            val ids = parsePlaintextTokenXml(storageNew)
+            if (ids != null) {
+                if (mode == AccountMode.TOKEN) accountType = "TOKEN_PLAINTEXT"
+                if (resolvedTag.isBlank()) {
+                    resolvedTag = computePlayerTag(ids.first, ids.second)
+                }
+            }
+        }
 
         ZipOutputStream(tempBundle).use { zos ->
             val targetFiles = if (mode == AccountMode.SC_ID) SCID_FILES else TOKEN_FILES
@@ -339,24 +406,13 @@ class NoxVaultEngine(
             targetFiles.forEach { fileName ->
                 val src = File(prefsDir, fileName)
                 if (src.exists()) {
-                    if (mode == AccountMode.TOKEN && fileName == "storage_new.xml") {
-                        val ids = parsePlaintextTokenXml(src)
-                        if (ids != null) {
-                            accountType = "TOKEN_PLAINTEXT"
-                            if (resolvedTag.isBlank()) {
-                                resolvedTag = computePlayerTag(ids.first, ids.second)
-                            }
-                        } else {
-                            accountType = "TOKEN_ENCRYPTED_SNAPSHOT"
-                        }
-                    }
                     zos.putNextEntry(ZipEntry(fileName))
                     zos.write(src.readBytes())
                     zos.closeEntry()
                     count++
                 }
             }
-            require(count > 0) { "Data akun belum ditemukan di Clone 0." }
+            require(count > 0) { "Data akun belum ditemukan di Clone 0. Buka & login di Clone 0 terlebih dahulu." }
         }
 
         if (resolvedTag.isNotBlank() && !resolvedTag.startsWith("#")) {
@@ -380,6 +436,7 @@ class NoxVaultEngine(
         val relPath = buildRelPath(folderRelPath, outFile.name)
         if (rememberPassword) {
             saveRememberedPassword(game, mode, relPath, password)
+            saveDefaultVaultPassword(password)
         }
 
         VaultEntry(
@@ -391,6 +448,142 @@ class NoxVaultEngine(
             note = note.trim(),
             accountType = accountType
         )
+    }
+
+    // --- Ekspor & Impor Backup ZIP Vault + Impor ListFarmToken.csv ---
+
+    fun exportVaultZip(game: TargetGame): Result<File> = runCatching {
+        val gameDir = getGameRoot(game)
+        val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        if (!downloadsDir.exists()) downloadsDir.mkdirs()
+
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val outFile = File(downloadsDir, "NoxBox_${game.dirName}_$stamp.zip")
+
+        ZipOutputStream(FileOutputStream(outFile)).use { zos ->
+            fun addDir(dir: File) {
+                dir.listFiles()?.forEach { f ->
+                    if (f.name.startsWith(".")) return@forEach
+                    if (f.isDirectory) {
+                        addDir(f)
+                    } else if (f.isFile) {
+                        val rel = f.relativeTo(gameDir).path.replace("\\", "/")
+                        zos.putNextEntry(ZipEntry(rel))
+                        FileInputStream(f).use { it.copyTo(zos) }
+                        zos.closeEntry()
+                    }
+                }
+            }
+            addDir(gameDir)
+        }
+        outFile
+    }
+
+    fun importVaultZip(game: TargetGame, uri: Uri): Result<Int> = runCatching {
+        val gameDir = getGameRoot(game)
+        val canonicalRoot = gameDir.canonicalPath
+        var restoredCount = 0
+
+        context.contentResolver.openInputStream(uri)?.use { rawIn ->
+            ZipInputStream(rawIn).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    if (!entry.isDirectory && !entry.name.contains("..")) {
+                        val outFile = File(gameDir, entry.name).canonicalFile
+                        if (outFile.path.startsWith(canonicalRoot)) {
+                            outFile.parentFile?.mkdirs()
+                            FileOutputStream(outFile).use { fos -> zis.copyTo(fos) }
+                            if (outFile.extension == "nxb") restoredCount++
+                        }
+                    }
+                    zis.closeEntry()
+                    entry = zis.nextEntry
+                }
+            }
+        } ?: throw IllegalStateException("Tidak bisa membaca file ZIP.")
+
+        restoredCount
+    }
+
+    fun importTokenCsvFromUri(
+        game: TargetGame,
+        folderRelPath: String,
+        uri: Uri,
+        password: String,
+        rememberPassword: Boolean
+    ): Result<Int> = runCatching {
+        val csvText = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+            ?: throw IllegalStateException("Tidak bisa membaca file CSV.")
+        importTokenCsv(game, folderRelPath, csvText, password, rememberPassword).getOrThrow()
+    }
+
+    fun importTokenCsv(
+        game: TargetGame,
+        folderRelPath: String,
+        csvText: String,
+        password: String,
+        rememberPassword: Boolean
+    ): Result<Int> = runCatching {
+        require(password.isNotEmpty()) { "Password enkripsi wajib diisi." }
+        val lines = csvText.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        require(lines.isNotEmpty()) { "Isi CSV kosong." }
+
+        var imported = 0
+        val targetDir = resolveSafeDir(game, AccountMode.TOKEN, folderRelPath)
+
+        lines.forEachIndexed { idx, line ->
+            val parts = line.split(",").map { it.trim() }
+            if (parts.size < 3) return@forEachIndexed
+            if (idx == 0 && parts[0].equals("Name", ignoreCase = true)) return@forEachIndexed
+
+            val accName = parts[0]
+            val rawId = parts[1]
+            val passToken = parts[2]
+            if (accName.isBlank() || passToken.isBlank()) return@forEachIndexed
+
+            val cleanName = sanitizeName(accName)
+            val normalizedTag = rawId.uppercase().let {
+                if (it.isNotBlank() && !it.startsWith("#")) "#$it" else it
+            }
+
+            val xmlBuilder = StringBuilder().apply {
+                append("<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n")
+                append("    <string name=\"pass_token\">${escapeXml(passToken)}</string>\n")
+                if (normalizedTag.isNotBlank()) {
+                    append("    <string name=\"player_tag\">${escapeXml(normalizedTag)}</string>\n")
+                }
+                append("</map>\n")
+            }
+
+            val tempBundle = ByteArrayOutputStream()
+            ZipOutputStream(tempBundle).use { zos ->
+                zos.putNextEntry(ZipEntry("storage_new.xml"))
+                zos.write(xmlBuilder.toString().toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+
+            val encryptedPayload = encryptAesGcm(tempBundle.toByteArray(), password)
+            val outFile = File(targetDir, "$cleanName.nxb")
+            val wrapperJson = JSONObject().apply {
+                put("name", accName)
+                put("tag", normalizedTag)
+                put("note", "Imported CSV")
+                put("type", "TOKEN_CSV")
+                put("payload", encryptedPayload)
+                put("updatedAt", System.currentTimeMillis())
+            }
+            outFile.writeText(wrapperJson.toString(2))
+
+            val relPath = buildRelPath(folderRelPath, outFile.name)
+            if (rememberPassword) {
+                saveRememberedPassword(game, AccountMode.TOKEN, relPath, password)
+            }
+            imported++
+        }
+
+        require(imported > 0) { "Tidak ada baris valid (format: Name,ID,PassToken)." }
+        if (rememberPassword) saveDefaultVaultPassword(password)
+        imported
     }
 
     // --- Switch & Launch ke Clone mana saja (0, 1, 2, ...) ---
@@ -412,6 +605,7 @@ class NoxVaultEngine(
 
         if (rememberPassword) {
             saveRememberedPassword(game, mode, metaRelativePath, password)
+            saveDefaultVaultPassword(password)
         }
 
         killVirtualApp(game.packageName, targetCloneId)
@@ -450,7 +644,7 @@ class NoxVaultEngine(
         launchVirtualApp(game.packageName, targetCloneId, label)
     }
 
-    // --- Rename, Edit, Move, Delete & Remembered Password ---
+    // --- Rename, Edit, Move, Folder Rename, Delete & Remembered Password ---
 
     fun renameOrEditAccount(
         game: TargetGame,
@@ -488,6 +682,28 @@ class NoxVaultEngine(
         newRel
     }
 
+    fun renameFolder(
+        game: TargetGame,
+        mode: AccountMode,
+        oldRelPath: String,
+        newFolderName: String
+    ): Result<String> = runCatching {
+        val oldDir = resolveSafeFile(game, mode, oldRelPath)
+        require(oldDir.exists() && oldDir.isDirectory) { "Folder tidak ditemukan." }
+        val cleanNew = sanitizeName(newFolderName)
+        require(cleanNew.isNotEmpty()) { "Nama folder baru tidak boleh kosong." }
+
+        val newDir = File(oldDir.parentFile, cleanNew)
+        require(newDir.absolutePath != oldDir.absolutePath) { "Nama folder sama." }
+        require(!newDir.exists()) { "Folder '$cleanNew' sudah ada." }
+        require(oldDir.renameTo(newDir)) { "Gagal mengganti nama folder." }
+
+        val parentRel = oldRelPath.substringBeforeLast("/", "")
+        val newRelPath = buildRelPath(parentRel, cleanNew)
+        migrateFolderPasswords(game, mode, oldRelPath, newRelPath)
+        newRelPath
+    }
+
     fun moveAccount(
         game: TargetGame,
         mode: AccountMode,
@@ -497,6 +713,7 @@ class NoxVaultEngine(
         val src = resolveSafeFile(game, mode, oldRelPath)
         val dstDir = resolveSafeDir(game, mode, targetFolderRelPath)
         val dst = File(dstDir, src.name)
+        require(src.canonicalPath != dst.canonicalPath) { "Akun sudah berada di folder tersebut." }
         require(!dst.exists()) { "Di folder tujuan sudah ada file bernama sama." }
         src.copyTo(dst)
         src.delete()
@@ -519,6 +736,15 @@ class NoxVaultEngine(
         return if (target.isDirectory) target.deleteRecursively() else target.delete()
     }
 
+    fun getDefaultVaultPassword(): String =
+        localKeyPrefs.getString(DEFAULT_PWD_KEY, "").orEmpty()
+
+    fun saveDefaultVaultPassword(pwd: String) {
+        if (pwd.isNotEmpty()) {
+            localKeyPrefs.edit().putString(DEFAULT_PWD_KEY, pwd).apply()
+        }
+    }
+
     fun getRememberedPassword(game: TargetGame, mode: AccountMode, relPath: String): String? =
         localKeyPrefs.getString(pwdKey(game, mode, relPath), null)
 
@@ -534,6 +760,20 @@ class NoxVaultEngine(
         val existing = getRememberedPassword(game, mode, oldRel) ?: return
         removeRememberedPassword(game, mode, oldRel)
         saveRememberedPassword(game, mode, newRel, existing)
+    }
+
+    private fun migrateFolderPasswords(game: TargetGame, mode: AccountMode, oldFolderRel: String, newFolderRel: String) {
+        val oldPrefix = "${game.dirName}|${mode.dirName}|$oldFolderRel/"
+        val newPrefix = "${game.dirName}|${mode.dirName}|$newFolderRel/"
+        val editor = localKeyPrefs.edit()
+        localKeyPrefs.all.forEach { (k, v) ->
+            if (k.startsWith(oldPrefix) && v is String) {
+                val suffix = k.removePrefix(oldPrefix)
+                editor.remove(k)
+                editor.putString("$newPrefix$suffix", v)
+            }
+        }
+        editor.apply()
     }
 
     private fun pwdKey(game: TargetGame, mode: AccountMode, relPath: String) =
@@ -587,6 +827,22 @@ class NoxVaultEngine(
         val spec = PBEKeySpec(password.toCharArray(), salt, PBKDF2_ITERATIONS, KEY_LENGTH_BITS)
         return SecretKeySpec(factory.generateSecret(spec).encoded, "AES")
     }
+
+    private fun parseScidHint(prefsDir: File): String = runCatching {
+        val scidFiles = listOf(
+            "com.supercell.id.util.SharedDataStorage.xml",
+            "com.supercell.id.scid_plugin.ScidPlugin.xml"
+        )
+        val emailRegex = Regex("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}")
+        for (name in scidFiles) {
+            val f = File(prefsDir, name)
+            if (!f.exists()) continue
+            val raw = f.readText()
+            val match = emailRegex.find(raw)
+            if (match != null) return@runCatching match.value.substringBefore("@")
+        }
+        ""
+    }.getOrDefault("")
 
     private fun parsePlaintextTokenXml(xmlFile: File): Pair<Long, Long>? = runCatching {
         var higher: Long? = null
@@ -678,4 +934,11 @@ class NoxVaultEngine(
 
     private fun sanitizeName(raw: String): String =
         raw.trim().replace(Regex("[\\\\/:*?\"<>|]"), "_")
+
+    private fun escapeXml(raw: String): String = raw
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&apos;")
 }
