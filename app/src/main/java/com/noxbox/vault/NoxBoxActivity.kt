@@ -58,7 +58,19 @@ class NoxBoxActivity : ComponentActivity() {
             }
 
             MaterialTheme(colorScheme = darkColorScheme()) {
-                NoxBoxScreen(engine = engine)
+                NoxBoxScreen(
+                    engine = engine,
+                    onSyncGameVersion = { game ->
+                        val clones = engine.getClones(game)
+                        Thread {
+                            clones.forEach { clone ->
+                                try {
+                                    BlackBoxCore.get().installPackageAsUser(game.packageName, clone.userId)
+                                } catch (_: Throwable) {}
+                            }
+                        }.start()
+                    }
+                )
             }
         }
     }
