@@ -2,7 +2,7 @@ plugins {
 alias(libs.plugins.android.application)
 alias(libs.plugins.jetbrains.kotlin.android)
 }
-​android {
+android {
 ​namespace 'top.niunaijun.blackboxa'
 compileSdk rootProject.ext.compileSdkVersion
 ndkVersion = "29.0.13846066"
