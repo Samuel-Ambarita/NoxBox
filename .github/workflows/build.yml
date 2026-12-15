@@ -23,7 +23,7 @@ jobs:
       - name: Accept Android SDK Licenses
         run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
 
-      - name: Sanitize spaces & remove legacy NewBlackbox UI
+      - name: Sanitize spaces, apply app icon & remove legacy UI
         run: |
           python3 - << 'EOF'
           import pathlib, shutil
@@ -38,6 +38,21 @@ jobs:
               if p.exists():
                   shutil.rmtree(p)
                   print('Removed legacy:', p)
+
+          icon_src = pathlib.Path('app/src/main/ic_launcher.png')
+          if icon_src.exists():
+              anydpi = pathlib.Path('app/src/main/res/mipmap-anydpi-v26')
+              if anydpi.exists():
+                  shutil.rmtree(anydpi)
+              for density in ('mdpi', 'hdpi', 'xhdpi', 'xxhdpi', 'xxxhdpi'):
+                  d = pathlib.Path(f'app/src/main/res/mipmap-{density}')
+                  d.mkdir(parents=True, exist_ok=True)
+                  for old in d.glob('ic_launcher*'):
+                      old.unlink()
+                  shutil.copy2(icon_src, d / 'ic_launcher.png')
+                  shutil.copy2(icon_src, d / 'ic_launcher_round.png')
+              print('Applied NoxBox app icon to all mipmap densities')
+
           for ext in ('*.gradle', '*.kt', '*.xml'):
               for p in pathlib.Path('.').rglob(ext):
                   s = p.read_text(encoding='utf-8', errors='ignore')
@@ -67,4 +82,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: NoxBox-APK
-          path: app/build/outputs/apk/**/*.apk
+          path: app/build/outputs/apk/**/*universal*.apk
