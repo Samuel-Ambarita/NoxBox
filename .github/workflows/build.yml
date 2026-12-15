@@ -23,6 +23,19 @@ jobs:
       - name: Accept Android SDK Licenses
         run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
 
+      - name: Sanitize invisible spaces from mobile copy-paste
+        run: |
+          python3 - << 'EOF'
+          import pathlib
+          for ext in ('*.gradle', '*.kt', '*.xml'):
+              for p in pathlib.Path('.').rglob(ext):
+                  s = p.read_text(encoding='utf-8', errors='ignore')
+                  cleaned = s.replace('\u00a0', ' ').replace('\u200b', '').replace('\ufeff', '')
+                  if cleaned != s:
+                      p.write_text(cleaned, encoding='utf-8')
+                      print('Cleaned:', p)
+          EOF
+
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
