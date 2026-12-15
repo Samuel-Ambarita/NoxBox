@@ -1,11 +1,15 @@
 package com.noxbox.vault
 
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.material3.MaterialTheme
@@ -16,6 +20,24 @@ import top.niunaijun.blackbox.core.env.BEnvironment
 import java.io.File
 
 class NoxBoxActivity : ComponentActivity() {
+
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+
+    private fun showToast(msg: String) {
+        mainHandler.post {
+            Toast.makeText(applicationContext, msg, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun isHostAppInstalled(packageName: String): Boolean = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, 0)
+        }
+        true
+    }.getOrDefault(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -34,11 +56,24 @@ class NoxBoxActivity : ComponentActivity() {
                         } catch (_: Throwable) {}
                     },
                     launchVirtualApp = { packageName, userId, _ ->
+                        if (!isHostAppInstalled(packageName)) {
+                            showToast("Aplikasi $packageName belum terpasang di HP utama.")
+                            throw IllegalStateException("Aplikasi utama belum terpasang.")
+                        }
+                        if (!BlackBoxCore.get().isAppInstalled(packageName, userId)) {
+                            val res = BlackBoxCore.get().installPackageAsUser(packageName, userId)
+                            if (!res.success) {
+                                val msg = "Gagal install di Clone $userId: ${res.msg}"
+                                showToast(msg)
+                                throw IllegalStateException(msg)
+                            }
+                        }
                         BlackBoxCore.get().launchApk(packageName, userId)
                     },
                     installOrUpdateVirtualApp = { packageName, userId ->
                         try {
-                            BlackBoxCore.get().installPackageAsUser(packageName, userId).success
+                            if (!isHostAppInstalled(packageName)) false
+                            else BlackBoxCore.get().installPackageAsUser(packageName, userId).success
                         } catch (_: Throwable) {
                             false
                         }
@@ -61,14 +96,17 @@ class NoxBoxActivity : ComponentActivity() {
                 NoxBoxScreen(
                     engine = engine,
                     onSyncGameVersion = { game ->
+                        if (!isHostAppInstalled(game.packageName)) {
+                            showToast("${game.label} belum terpasang di HP utama.")
+                            return@NoxBoxScreen
+                        }
                         val clones = engine.getClones(game)
-                        Thread {
-                            clones.forEach { clone ->
-                                try {
-                                    BlackBoxCore.get().installPackageAsUser(game.packageName, clone.userId)
-                                } catch (_: Throwable) {}
-                            }
-                        }.start()
+                        clones.forEach { clone ->
+                            try {
+                                BlackBoxCore.get().installPackageAsUser(game.packageName, clone.userId)
+                            } catch (_: Throwable) {}
+                        }
+                        showToast("Sinkronisasi versi ${game.label} selesai.")
                     }
                 )
             }
