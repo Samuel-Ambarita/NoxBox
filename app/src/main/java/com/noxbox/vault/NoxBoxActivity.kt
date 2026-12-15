@@ -60,7 +60,9 @@ class NoxBoxActivity : ComponentActivity() {
                             showToast("Aplikasi $packageName belum terpasang di HP utama.")
                             throw IllegalStateException("Aplikasi utama belum terpasang.")
                         }
-                        if (!BlackBoxCore.get().isAppInstalled(packageName, userId)) {
+                        val isInstalled = BlackBoxCore.get().getInstalledPackages(0, userId)
+                            .any { it.packageName == packageName }
+                        if (!isInstalled) {
                             val res = BlackBoxCore.get().installPackageAsUser(packageName, userId)
                             if (!res.success) {
                                 val msg = "Gagal install di Clone $userId: ${res.msg}"
