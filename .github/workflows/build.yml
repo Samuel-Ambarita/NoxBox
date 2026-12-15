@@ -23,7 +23,7 @@ jobs:
       - name: Accept Android SDK Licenses
         run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
 
-      - name: Sanitize spaces, apply app icon & remove legacy UI
+      - name: Sanitize spaces, deduplicate .kt files, apply icon & remove legacy UI
         run: |
           python3 - << 'EOF'
           import pathlib, shutil
@@ -38,6 +38,19 @@ jobs:
               if p.exists():
                   shutil.rmtree(p)
                   print('Removed legacy:', p)
+
+          vault_dir = pathlib.Path('app/src/main/java/com/noxbox/vault')
+          if vault_dir.exists():
+              seen = {}
+              for f in vault_dir.glob('*.kt'):
+                  seen.setdefault(f.name.lower(), []).append(f)
+              for low, files in seen.items():
+                  if len(files) > 1:
+                      keep = max(files, key=lambda p: p.stat().st_size)
+                      for old in files:
+                          if old != keep:
+                              old.unlink()
+                              print('Removed duplicate:', old)
 
           icon_src = pathlib.Path('app/src/main/ic_launcher.png')
           if icon_src.exists():
