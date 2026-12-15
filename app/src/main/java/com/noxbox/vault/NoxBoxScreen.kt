@@ -4,6 +4,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
@@ -24,6 +26,9 @@ import com.noxbox.vault.NoxVaultEngine.AccountMode
 import com.noxbox.vault.NoxVaultEngine.CloneProfile
 import com.noxbox.vault.NoxVaultEngine.TargetGame
 import com.noxbox.vault.NoxVaultEngine.VaultEntry
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -32,6 +37,8 @@ fun NoxBoxScreen(
     onSyncGameVersion: (TargetGame) -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
     var selectedGame by remember { mutableStateOf(TargetGame.COC) }
     var bottomTab by remember { mutableStateOf(0) } // 0: SC ID, 1: Token, 2: Clones
     var currentPath by remember { mutableStateOf("") }
@@ -42,14 +49,26 @@ fun NoxBoxScreen(
     var clones by remember { mutableStateOf<List<CloneProfile>>(emptyList()) }
     var stats by remember { mutableStateOf(NoxVaultEngine.VaultStats(0, 0, 0, 0)) }
     var updateAvailable by remember { mutableStateOf(false) }
+    var isBusy by remember { mutableStateOf(false) }
 
-    // Dialog / Sheet states
+    // Multi-select checklist state
+    var isSelectionMode by remember { mutableStateOf(false) }
+    var selectedPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    // Dialog / Sheet / Menu states
+    var showTopMenu by remember { mutableStateOf(false) }
     var actionTarget by remember { mutableStateOf<VaultEntry?>(null) }
+    var folderActionTarget by remember { mutableStateOf<VaultEntry?>(null) }
     var showCaptureDialog by remember { mutableStateOf(false) }
     var showNewFolderDialog by remember { mutableStateOf(false) }
+    var showImportCsvDialog by remember { mutableStateOf(false) }
     var launchConfirmEntry by remember { mutableStateOf<Pair<VaultEntry, Int>?>(null) }
     var editTarget by remember { mutableStateOf<VaultEntry?>(null) }
-    var deleteConfirmEntry by remember { mutableStateOf<VaultEntry?>(null) }
+    var renameFolderTarget by remember { mutableStateOf<VaultEntry?>(null) }
+    var moveTargets by remember { mutableStateOf<List<VaultEntry>>(emptyList()) }
+    var deleteConfirmEntries by remember { mutableStateOf<List<VaultEntry>>(emptyList()) }
+    var editCloneTarget by remember { mutableStateOf<CloneProfile?>(null) }
+    var deleteCloneTarget by remember { mutableStateOf<CloneProfile?>(null) }
 
     fun refreshAll() {
         clones = engine.getClones(selectedGame)
@@ -63,7 +82,52 @@ fun NoxBoxScreen(
         }
     }
 
+    val zipImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                isBusy = true
+                val res = withContext(Dispatchers.IO) { engine.importVaultZip(selectedGame, uri) }
+                isBusy = false
+                res.onSuccess { count ->
+                    refreshAll()
+                    Toast.makeText(context, "Berhasil impor $count akun dari backup ZIP!", Toast.LENGTH_LONG).show()
+                }.onFailure {
+                    Toast.makeText(context, "Gagal impor ZIP: ${it.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    val csvFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val pwd = engine.getDefaultVaultPassword()
+            if (pwd.isBlank()) {
+                Toast.makeText(context, "Isi & simpan dulu 1 password default lewat Import CSV atau Capture.", Toast.LENGTH_LONG).show()
+            } else {
+                scope.launch {
+                    isBusy = true
+                    val res = withContext(Dispatchers.IO) {
+                        engine.importTokenCsvFromUri(selectedGame, currentPath, uri, pwd, true)
+                    }
+                    isBusy = false
+                    res.onSuccess { count ->
+                        refreshAll()
+                        Toast.makeText(context, "$count akun CSV berhasil diimpor!", Toast.LENGTH_LONG).show()
+                    }.onFailure {
+                        Toast.makeText(context, "Gagal impor CSV: ${it.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+    }
+
     LaunchedEffect(selectedGame, bottomTab, currentPath, searchQuery, globalFilterMode) {
+        isSelectionMode = false
+        selectedPaths = emptySet()
         refreshAll()
     }
 
@@ -71,28 +135,128 @@ fun NoxBoxScreen(
         modifier = Modifier.systemBarsPadding().imePadding(),
         topBar = {
             Column {
-                TopAppBar(
-                    title = {
-                        Column {
-                            Text("NoxBox • ${selectedGame.label}", fontWeight = FontWeight.Bold)
-                            Text(
-                                "${stats.totalAccounts} Akun • ${stats.scidCount} SC ID • ${stats.tokenCount} Token • ${stats.activeCloneCount} Clone Aktif",
-                                style = MaterialTheme.typography.labelSmall,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                if (isSelectionMode) {
+                    TopAppBar(
+                        title = { Text("${selectedPaths.size} dipilih") },
+                        navigationIcon = {
+                            IconButton(onClick = {
+                                isSelectionMode = false
+                                selectedPaths = emptySet()
+                            }) {
+                                Icon(Icons.Default.Close, contentDescription = "Batal Pilih")
+                            }
+                        },
+                        actions = {
+                            val accountEntries = entries.filter { !it.isDirectory }
+                            IconButton(onClick = {
+                                selectedPaths = if (selectedPaths.size == accountEntries.size) {
+                                    emptySet()
+                                } else {
+                                    accountEntries.map { it.relativePath }.toSet()
+                                }
+                            }) {
+                                Icon(Icons.Default.SelectAll, contentDescription = "Pilih Semua")
+                            }
+                            if (selectedPaths.isNotEmpty()) {
+                                IconButton(onClick = {
+                                    moveTargets = entries.filter { !it.isDirectory && it.relativePath in selectedPaths }
+                                }) {
+                                    Icon(Icons.Default.DriveFileMove, contentDescription = "Pindah ke Folder")
+                                }
+                                IconButton(onClick = {
+                                    deleteConfirmEntries = entries.filter { !it.isDirectory && it.relativePath in selectedPaths }
+                                }) {
+                                    Icon(Icons.Default.Delete, contentDescription = "Hapus Terpilih")
+                                }
+                            }
                         }
-                    },
-                    actions = {
-                        TextButton(onClick = {
-                            selectedGame = if (selectedGame == TargetGame.COC) TargetGame.HAYDAY else TargetGame.COC
-                            currentPath = ""
-                            searchQuery = ""
-                        }) {
-                            Text(if (selectedGame == TargetGame.COC) "Ke Hay Day" else "Ke CoC")
+                    )
+                } else {
+                    TopAppBar(
+                        title = {
+                            Column {
+                                Text("NoxBox • ${selectedGame.label}", fontWeight = FontWeight.Bold)
+                                Text(
+                                    "${stats.totalAccounts} Akun • ${stats.scidCount} SC ID • ${stats.tokenCount} Token • ${stats.activeCloneCount} Clone Aktif",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        },
+                        actions = {
+                            if (bottomTab in 0..1 && entries.any { !it.isDirectory }) {
+                                IconButton(onClick = { isSelectionMode = true }) {
+                                    Icon(Icons.Default.Checklist, contentDescription = "Checklist Pindah/Hapus")
+                                }
+                            }
+                            TextButton(onClick = {
+                                selectedGame = if (selectedGame == TargetGame.COC) TargetGame.HAYDAY else TargetGame.COC
+                                currentPath = ""
+                                searchQuery = ""
+                            }) {
+                                Text(if (selectedGame == TargetGame.COC) "Hay Day" else "CoC")
+                            }
+                            Box {
+                                IconButton(onClick = { showTopMenu = true }) {
+                                    Icon(Icons.Default.MoreVert, contentDescription = "Menu Ekspor & Impor")
+                                }
+                                DropdownMenu(
+                                    expanded = showTopMenu,
+                                    onDismissRequest = { showTopMenu = false }
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Ekspor Backup Vault (.zip)") },
+                                        leadingIcon = { Icon(Icons.Default.Download, contentDescription = null) },
+                                        onClick = {
+                                            showTopMenu = false
+                                            scope.launch {
+                                                isBusy = true
+                                                val res = withContext(Dispatchers.IO) { engine.exportVaultZip(selectedGame) }
+                                                isBusy = false
+                                                res.onSuccess { file ->
+                                                    Toast.makeText(context, "Backup disimpan di Download/${file.name}", Toast.LENGTH_LONG).show()
+                                                }.onFailure {
+                                                    Toast.makeText(context, "Gagal ekspor: ${it.message}", Toast.LENGTH_LONG).show()
+                                                }
+                                            }
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Impor Backup Vault (.zip)") },
+                                        leadingIcon = { Icon(Icons.Default.UploadFile, contentDescription = null) },
+                                        onClick = {
+                                            showTopMenu = false
+                                            zipImportLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Impor Token CSV (Tempel Teks)") },
+                                        leadingIcon = { Icon(Icons.Default.TableChart, contentDescription = null) },
+                                        onClick = {
+                                            showTopMenu = false
+                                            bottomTab = 1
+                                            showImportCsvDialog = true
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Impor Token CSV (Pilih File)") },
+                                        leadingIcon = { Icon(Icons.Default.FolderOpen, contentDescription = null) },
+                                        onClick = {
+                                            showTopMenu = false
+                                            bottomTab = 1
+                                            csvFileLauncher.launch(arrayOf("text/csv", "text/comma-separated-values", "text/plain", "*/*"))
+                                        }
+                                    )
+                                }
+                            }
                         }
-                    }
-                )
+                    )
+                }
+
+                if (isBusy) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
 
                 if (updateAvailable) {
                     Surface(
@@ -100,8 +264,12 @@ fun NoxBoxScreen(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
                         shape = MaterialTheme.shapes.small,
                         onClick = {
-                            onSyncGameVersion(selectedGame)
-                            refreshAll()
+                            scope.launch {
+                                isBusy = true
+                                withContext(Dispatchers.IO) { onSyncGameVersion(selectedGame) }
+                                isBusy = false
+                                refreshAll()
+                            }
                         }
                     ) {
                         Row(
@@ -202,7 +370,7 @@ fun NoxBoxScreen(
             }
         },
         floatingActionButton = {
-            if (bottomTab in 0..1 && searchQuery.isBlank()) {
+            if (bottomTab in 0..1 && searchQuery.isBlank() && !isSelectionMode) {
                 Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     SmallFloatingActionButton(onClick = { showNewFolderDialog = true }) {
                         Icon(Icons.Default.CreateNewFolder, contentDescription = "Folder Baru")
@@ -224,9 +392,14 @@ fun NoxBoxScreen(
             ) {
                 item {
                     OutlinedButton(
+                        enabled = !isBusy,
                         onClick = {
-                            engine.addNewClone(selectedGame)
-                            refreshAll()
+                            scope.launch {
+                                isBusy = true
+                                withContext(Dispatchers.IO) { engine.addNewClone(selectedGame) }
+                                isBusy = false
+                                refreshAll()
+                            }
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -236,6 +409,7 @@ fun NoxBoxScreen(
                     }
                 }
                 items(clones, key = { it.userId }) { clone ->
+                    var cloneMenuExpanded by remember(clone.userId) { mutableStateOf(false) }
                     Card(modifier = Modifier.fillMaxWidth()) {
                         Row(
                             modifier = Modifier.padding(14.dp).fillMaxWidth(),
@@ -250,12 +424,62 @@ fun NoxBoxScreen(
                                 }
                                 Text(activeText, style = MaterialTheme.typography.bodySmall)
                             }
-                            TextButton(onClick = {
-                                engine.cleanClone(selectedGame, clone.userId)
-                                refreshAll()
-                                Toast.makeText(context, "${clone.displayName} dibersihkan", Toast.LENGTH_SHORT).show()
-                            }) {
-                                Text("Clean")
+                            FilledTonalButton(
+                                enabled = !isBusy,
+                                onClick = {
+                                    scope.launch {
+                                        isBusy = true
+                                        val res = withContext(Dispatchers.IO) {
+                                            engine.launchClone(selectedGame, clone.userId)
+                                        }
+                                        isBusy = false
+                                        res.onFailure {
+                                            Toast.makeText(context, it.message ?: "Gagal membuka Clone", Toast.LENGTH_LONG).show()
+                                        }
+                                    }
+                                }
+                            ) {
+                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Buka")
+                            }
+                            Box {
+                                IconButton(onClick = { cloneMenuExpanded = true }) {
+                                    Icon(Icons.Default.MoreVert, contentDescription = "Opsi Clone")
+                                }
+                                DropdownMenu(
+                                    expanded = cloneMenuExpanded,
+                                    onDismissRequest = { cloneMenuExpanded = false }
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Edit Nama Clone") },
+                                        leadingIcon = { Icon(Icons.Default.Edit, contentDescription = null) },
+                                        onClick = {
+                                            cloneMenuExpanded = false
+                                            editCloneTarget = clone
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Clean (Bersihkan Sesi)") },
+                                        leadingIcon = { Icon(Icons.Default.CleaningServices, contentDescription = null) },
+                                        onClick = {
+                                            cloneMenuExpanded = false
+                                            engine.cleanClone(selectedGame, clone.userId)
+                                            refreshAll()
+                                            Toast.makeText(context, "${clone.displayName} dibersihkan", Toast.LENGTH_SHORT).show()
+                                        }
+                                    )
+                                    if (clone.userId > 0) {
+                                        DropdownMenuItem(
+                                            text = { Text("Hapus Clone") },
+                                            leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null) },
+                                            onClick = {
+                                                cloneMenuExpanded = false
+                                                deleteCloneTarget = clone
+                                            }
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -268,21 +492,31 @@ fun NoxBoxScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 items(entries, key = { "${it.mode.dirName}_${it.relativePath}" }) { item ->
+                    val isChecked = item.relativePath in selectedPaths
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
                             .combinedClickable(
                                 onClick = {
-                                    if (item.isDirectory) {
-                                        currentPath = item.relativePath
+                                    if (isSelectionMode) {
+                                        if (!item.isDirectory) {
+                                            selectedPaths = if (isChecked) selectedPaths - item.relativePath else selectedPaths + item.relativePath
+                                        }
                                     } else {
-                                        val defaultClone = item.activeOnCloneIds.firstOrNull() ?: 0
-                                        launchConfirmEntry = Pair(item, defaultClone)
+                                        if (item.isDirectory) {
+                                            currentPath = item.relativePath
+                                        } else {
+                                            val defaultClone = item.activeOnCloneIds.firstOrNull() ?: 0
+                                            launchConfirmEntry = Pair(item, defaultClone)
+                                        }
                                     }
                                 },
                                 onLongClick = {
-                                    if (!item.isDirectory) actionTarget = item
-                                    else deleteConfirmEntry = item
+                                    if (item.isDirectory) {
+                                        folderActionTarget = item
+                                    } else {
+                                        actionTarget = item
+                                    }
                                 }
                             )
                     ) {
@@ -290,10 +524,19 @@ fun NoxBoxScreen(
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp).fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(
-                                imageVector = if (item.isDirectory) Icons.Default.Folder else Icons.Default.Person,
-                                contentDescription = null
-                            )
+                            if (isSelectionMode && !item.isDirectory) {
+                                Checkbox(
+                                    checked = isChecked,
+                                    onCheckedChange = { checked ->
+                                        selectedPaths = if (checked) selectedPaths + item.relativePath else selectedPaths - item.relativePath
+                                    }
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = if (item.isDirectory) Icons.Default.Folder else Icons.Default.Person,
+                                    contentDescription = null
+                                )
+                            }
                             Spacer(Modifier.width(12.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
@@ -320,11 +563,25 @@ fun NoxBoxScreen(
                                     )
                                 }
                             }
-                            if (item.activeOnCloneIds.isNotEmpty()) {
+                            if (item.activeOnCloneIds.isNotEmpty() && !isSelectionMode) {
                                 AssistChip(
                                     onClick = {},
                                     label = { Text("C${item.activeOnCloneIds.joinToString(",")}") }
                                 )
+                            }
+                            if (!isSelectionMode) {
+                                if (item.isDirectory) {
+                                    IconButton(onClick = { folderActionTarget = item }) {
+                                        Icon(Icons.Default.MoreVert, contentDescription = "Opsi Folder")
+                                    }
+                                } else {
+                                    IconButton(onClick = {
+                                        val defaultClone = item.activeOnCloneIds.firstOrNull() ?: 0
+                                        launchConfirmEntry = Pair(item, defaultClone)
+                                    }) {
+                                        Icon(Icons.Default.PlayArrow, contentDescription = "Mainkan")
+                                    }
+                                }
                             }
                         }
                     }
@@ -333,7 +590,7 @@ fun NoxBoxScreen(
         }
     }
 
-    // Bottom Sheet Long-Press untuk Akun (Run di Clone X, Salin Tagar, Edit, Hapus)
+    // Bottom Sheet Long-Press untuk Akun (Run di Clone X, Checklist, Salin Tagar, Pindah Folder, Edit, Hapus)
     actionTarget?.let { entry ->
         ModalBottomSheet(onDismissRequest = { actionTarget = null }) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -349,6 +606,15 @@ fun NoxBoxScreen(
                         }
                     }
                 }
+                ListItem(
+                    headlineContent = { Text("Pilih Banyak (Checklist)") },
+                    leadingContent = { Icon(Icons.Default.Checklist, contentDescription = null) },
+                    modifier = Modifier.combinedClickable(onClick = {
+                        isSelectionMode = true
+                        selectedPaths = setOf(entry.relativePath)
+                        actionTarget = null
+                    })
+                )
                 if (entry.playerTag.isNotBlank()) {
                     ListItem(
                         headlineContent = { Text("Salin Tagar (${entry.playerTag})") },
@@ -362,6 +628,14 @@ fun NoxBoxScreen(
                     )
                 }
                 ListItem(
+                    headlineContent = { Text("Pindah ke Folder") },
+                    leadingContent = { Icon(Icons.Default.DriveFileMove, contentDescription = null) },
+                    modifier = Modifier.combinedClickable(onClick = {
+                        moveTargets = listOf(entry)
+                        actionTarget = null
+                    })
+                )
+                ListItem(
                     headlineContent = { Text("Rename / Edit Tagar & Catatan") },
                     leadingContent = { Icon(Icons.Default.Edit, contentDescription = null) },
                     modifier = Modifier.combinedClickable(onClick = {
@@ -373,8 +647,34 @@ fun NoxBoxScreen(
                     headlineContent = { Text("Hapus Akun") },
                     leadingContent = { Icon(Icons.Default.Delete, contentDescription = null) },
                     modifier = Modifier.combinedClickable(onClick = {
-                        deleteConfirmEntry = entry
+                        deleteConfirmEntries = listOf(entry)
                         actionTarget = null
+                    })
+                )
+                Spacer(Modifier.height(16.dp))
+            }
+        }
+    }
+
+    // Bottom Sheet Opsi Folder (Rename & Hapus Folder)
+    folderActionTarget?.let { folder ->
+        ModalBottomSheet(onDismissRequest = { folderActionTarget = null }) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Folder: ${folder.name}", fontWeight = FontWeight.Bold)
+                ListItem(
+                    headlineContent = { Text("Rename Folder") },
+                    leadingContent = { Icon(Icons.Default.Edit, contentDescription = null) },
+                    modifier = Modifier.combinedClickable(onClick = {
+                        renameFolderTarget = folder
+                        folderActionTarget = null
+                    })
+                )
+                ListItem(
+                    headlineContent = { Text("Hapus Folder (${folder.childCount} akun di dalamnya)") },
+                    leadingContent = { Icon(Icons.Default.Delete, contentDescription = null) },
+                    modifier = Modifier.combinedClickable(onClick = {
+                        deleteConfirmEntries = listOf(folder)
+                        folderActionTarget = null
                     })
                 )
                 Spacer(Modifier.height(16.dp))
@@ -385,10 +685,11 @@ fun NoxBoxScreen(
     // Dialog Masukkan Password saat Switch & Launch
     launchConfirmEntry?.let { (entry, targetCloneId) ->
         val remembered = remember(entry.relativePath) {
-            engine.getRememberedPassword(selectedGame, entry.mode, entry.relativePath).orEmpty()
+            engine.getRememberedPassword(selectedGame, entry.mode, entry.relativePath)
+                ?: engine.getDefaultVaultPassword()
         }
         var pwd by remember(entry.relativePath) { mutableStateOf(remembered) }
-        var rememberCheck by remember { mutableStateOf(remembered.isNotEmpty()) }
+        var rememberCheck by remember { mutableStateOf(true) }
 
         AlertDialog(
             onDismissRequest = { launchConfirmEntry = null },
@@ -409,11 +710,20 @@ fun NoxBoxScreen(
                 }
             },
             confirmButton = {
-                TextButton(onClick = {
-                    engine.switchAndLaunch(selectedGame, entry.mode, entry.relativePath, targetCloneId, pwd, rememberCheck)
-                        .onSuccess { launchConfirmEntry = null; refreshAll() }
-                        .onFailure { Toast.makeText(context, "Password salah / gagal: ${it.message}", Toast.LENGTH_LONG).show() }
-                }) { Text("Switch & Launch") }
+                TextButton(
+                    enabled = !isBusy,
+                    onClick = {
+                        scope.launch {
+                            isBusy = true
+                            val res = withContext(Dispatchers.IO) {
+                                engine.switchAndLaunch(selectedGame, entry.mode, entry.relativePath, targetCloneId, pwd, rememberCheck)
+                            }
+                            isBusy = false
+                            res.onSuccess { launchConfirmEntry = null; refreshAll() }
+                                .onFailure { Toast.makeText(context, "Password salah / gagal: ${it.message}", Toast.LENGTH_LONG).show() }
+                        }
+                    }
+                ) { Text("Switch & Launch") }
             },
             dismissButton = {
                 TextButton(onClick = { launchConfirmEntry = null }) { Text("Batal") }
@@ -421,15 +731,17 @@ fun NoxBoxScreen(
         )
     }
 
-    // Dialog Capture dari Clone 0 (dengan deteksi tagar & duplikat)
+    // Dialog Capture dari Clone 0 (auto-deteksi tagar, nama/email SCID, & default password)
     if (showCaptureDialog) {
         val mode = if (bottomTab == 0) AccountMode.SC_ID else AccountMode.TOKEN
-        val autoTag = remember { if (mode == AccountMode.TOKEN) engine.readActiveTagFromClone0(selectedGame) else "" }
-        val dupCheck = remember(autoTag) { engine.checkDuplicateInVault(selectedGame, autoTag) }
-        var accName by remember { mutableStateOf("") }
-        var tagInput by remember { mutableStateOf(autoTag) }
+        val hint = remember(selectedGame, mode) { engine.readActiveHintFromClone0(selectedGame) }
+        val dupCheck = remember(hint.playerTag) { engine.checkDuplicateInVault(selectedGame, hint.playerTag) }
+        val defaultPwd = remember { engine.getDefaultVaultPassword() }
+
+        var accName by remember { mutableStateOf(hint.suggestedName) }
+        var tagInput by remember { mutableStateOf(hint.playerTag) }
         var noteInput by remember { mutableStateOf("") }
-        var pwdInput by remember { mutableStateOf("") }
+        var pwdInput by remember { mutableStateOf(defaultPwd) }
         var rememberPwd by remember { mutableStateOf(true) }
 
         AlertDialog(
@@ -437,9 +749,16 @@ fun NoxBoxScreen(
             title = { Text("Capture Sesi Clone 0 (${mode.label})") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!hint.hasSession) {
+                        Text(
+                            "Belum ada sesi login di Clone 0. Tap 'Buka Clone 0' dulu, login akunmu, lalu kembali ke sini.",
+                            color = MaterialTheme.colorScheme.tertiary,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
                     if (dupCheck.exists) {
                         Text(
-                            "Peringatan: Tagar $autoTag sudah ada di ${dupCheck.existingName} (${dupCheck.existingPath})",
+                            "Peringatan: Tagar ${hint.playerTag} sudah ada di ${dupCheck.existingName} (${dupCheck.existingPath})",
                             color = MaterialTheme.colorScheme.error,
                             style = MaterialTheme.typography.bodySmall
                         )
@@ -447,6 +766,66 @@ fun NoxBoxScreen(
                     OutlinedTextField(value = accName, onValueChange = { accName = it }, label = { Text("Nama Akun") }, singleLine = true)
                     OutlinedTextField(value = tagInput, onValueChange = { tagInput = it }, label = { Text("Tagar (#...)") }, singleLine = true)
                     OutlinedTextField(value = noteInput, onValueChange = { noteInput = it }, label = { Text("Catatan (opsional)") }, singleLine = true)
+                    OutlinedTextField(
+                        value = pwdInput,
+                        onValueChange = { pwdInput = it },
+                        label = { Text("Password Enkripsi (otomatis diingat)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = rememberPwd, onCheckedChange = { rememberPwd = it })
+                        Text("Ingat & jadikan password default")
+                    }
+                }
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!hint.hasSession) {
+                        TextButton(onClick = {
+                            showCaptureDialog = false
+                            scope.launch {
+                                isBusy = true
+                                val res = withContext(Dispatchers.IO) { engine.launchClone(selectedGame, 0) }
+                                isBusy = false
+                                res.onFailure { Toast.makeText(context, it.message ?: "Gagal membuka Clone 0", Toast.LENGTH_LONG).show() }
+                            }
+                        }) { Text("Buka Clone 0") }
+                    }
+                    TextButton(onClick = {
+                        engine.captureFromClone0(selectedGame, mode, currentPath, accName, tagInput, noteInput, pwdInput, rememberPwd)
+                            .onSuccess {
+                                showCaptureDialog = false
+                                refreshAll()
+                                Toast.makeText(context, "Tersimpan & terenkripsi!", Toast.LENGTH_SHORT).show()
+                            }
+                            .onFailure { Toast.makeText(context, "Gagal: ${it.message}", Toast.LENGTH_LONG).show() }
+                    }) { Text("Simpan") }
+                }
+            },
+            dismissButton = { TextButton(onClick = { showCaptureDialog = false }) { Text("Batal") } }
+        )
+    }
+
+    // Dialog Import CSV (ListFarmToken.csv: Name,ID,PassToken)
+    if (showImportCsvDialog) {
+        var csvText by remember { mutableStateOf("") }
+        var pwdInput by remember { mutableStateOf(engine.getDefaultVaultPassword()) }
+        var rememberPwd by remember { mutableStateOf(true) }
+
+        AlertDialog(
+            onDismissRequest = { showImportCsvDialog = false },
+            title = { Text("Import ListFarmToken.csv") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Tempel isi CSV format: Name,ID,PassToken", style = MaterialTheme.typography.bodySmall)
+                    OutlinedTextField(
+                        value = csvText,
+                        onValueChange = { csvText = it },
+                        label = { Text("Isi CSV") },
+                        minLines = 4,
+                        maxLines = 8
+                    )
                     OutlinedTextField(
                         value = pwdInput,
                         onValueChange = { pwdInput = it },
@@ -462,16 +841,138 @@ fun NoxBoxScreen(
             },
             confirmButton = {
                 TextButton(onClick = {
-                    engine.captureFromClone0(selectedGame, mode, currentPath, accName, tagInput, noteInput, pwdInput, rememberPwd)
-                        .onSuccess {
-                            showCaptureDialog = false
+                    engine.importTokenCsv(selectedGame, currentPath, csvText, pwdInput, rememberPwd)
+                        .onSuccess { count ->
+                            showImportCsvDialog = false
                             refreshAll()
-                            Toast.makeText(context, "Tersimpan & terenkripsi!", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "$count akun berhasil diimpor!", Toast.LENGTH_SHORT).show()
                         }
                         .onFailure { Toast.makeText(context, "Gagal: ${it.message}", Toast.LENGTH_LONG).show() }
+                }) { Text("Import") }
+            },
+            dismissButton = { TextButton(onClick = { showImportCsvDialog = false }) { Text("Batal") } }
+        )
+    }
+
+    // Dialog Pindah Folder (Single & Multi-Select)
+    if (moveTargets.isNotEmpty()) {
+        val sampleMode = moveTargets.first().mode
+        val folders = remember(selectedGame, sampleMode) {
+            engine.listAllFolders(selectedGame, sampleMode)
+        }
+        val titleText = if (moveTargets.size == 1) {
+            "Pindah '${moveTargets.first().name}' ke..."
+        } else {
+            "Pindah ${moveTargets.size} akun ke..."
+        }
+        AlertDialog(
+            onDismissRequest = { moveTargets = emptyList() },
+            title = { Text(titleText) },
+            text = {
+                LazyColumn(modifier = Modifier.heightIn(max = 260.dp)) {
+                    items(folders) { folder ->
+                        val label = if (folder.isBlank()) "Root (Utama)" else folder.replace("/", " > ")
+                        ListItem(
+                            headlineContent = { Text(label) },
+                            leadingContent = { Icon(Icons.Default.Folder, contentDescription = null) },
+                            modifier = Modifier.combinedClickable(onClick = {
+                                var moved = 0
+                                var lastErr: String? = null
+                                moveTargets.forEach { target ->
+                                    engine.moveAccount(selectedGame, target.mode, target.relativePath, folder)
+                                        .onSuccess { moved++ }
+                                        .onFailure { lastErr = it.message }
+                                }
+                                moveTargets = emptyList()
+                                isSelectionMode = false
+                                selectedPaths = emptySet()
+                                refreshAll()
+                                val msg = if (moved > 0) "$moved akun dipindahkan ke $label" else (lastErr ?: "Gagal memindahkan")
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            })
+                        )
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { moveTargets = emptyList() }) { Text("Tutup") } }
+        )
+    }
+
+    // Dialog Rename Folder
+    renameFolderTarget?.let { folder ->
+        var newFolderName by remember { mutableStateOf(folder.name) }
+        AlertDialog(
+            onDismissRequest = { renameFolderTarget = null },
+            title = { Text("Rename Folder") },
+            text = {
+                OutlinedTextField(
+                    value = newFolderName,
+                    onValueChange = { newFolderName = it },
+                    label = { Text("Nama Folder Baru") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    engine.renameFolder(selectedGame, folder.mode, folder.relativePath, newFolderName)
+                        .onSuccess {
+                            renameFolderTarget = null
+                            refreshAll()
+                            Toast.makeText(context, "Nama folder diubah", Toast.LENGTH_SHORT).show()
+                        }
+                        .onFailure { Toast.makeText(context, it.message, Toast.LENGTH_LONG).show() }
                 }) { Text("Simpan") }
             },
-            dismissButton = { TextButton(onClick = { showCaptureDialog = false }) { Text("Batal") } }
+            dismissButton = { TextButton(onClick = { renameFolderTarget = null }) { Text("Batal") } }
+        )
+    }
+
+    // Dialog Edit Nama Clone
+    editCloneTarget?.let { clone ->
+        var cloneName by remember { mutableStateOf(clone.displayName) }
+        AlertDialog(
+            onDismissRequest = { editCloneTarget = null },
+            title = { Text("Edit Clone ${clone.userId}") },
+            text = {
+                OutlinedTextField(
+                    value = cloneName,
+                    onValueChange = { cloneName = it },
+                    label = { Text("Nama Clone") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (cloneName.isNotBlank()) {
+                        engine.editClone(selectedGame, clone.userId, cloneName, clone.colorHex)
+                        editCloneTarget = null
+                        refreshAll()
+                    }
+                }) { Text("Simpan") }
+            },
+            dismissButton = { TextButton(onClick = { editCloneTarget = null }) { Text("Batal") } }
+        )
+    }
+
+    // Dialog Konfirmasi Hapus Clone
+    deleteCloneTarget?.let { clone ->
+        AlertDialog(
+            onDismissRequest = { deleteCloneTarget = null },
+            title = { Text("Hapus ${clone.displayName}?") },
+            text = { Text("Sesi aktif di ${clone.displayName} akan dibersihkan dan profil clone dihapus dari daftar.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    engine.deleteClone(selectedGame, clone.userId)
+                        .onSuccess {
+                            deleteCloneTarget = null
+                            refreshAll()
+                            Toast.makeText(context, "${clone.displayName} dihapus", Toast.LENGTH_SHORT).show()
+                        }
+                        .onFailure { Toast.makeText(context, it.message, Toast.LENGTH_LONG).show() }
+                }) { Text("Hapus") }
+            },
+            dismissButton = { TextButton(onClick = { deleteCloneTarget = null }) { Text("Batal") } }
         )
     }
 
@@ -517,19 +1018,28 @@ fun NoxBoxScreen(
         )
     }
 
-    deleteConfirmEntry?.let { entry ->
+    if (deleteConfirmEntries.isNotEmpty()) {
+        val msg = if (deleteConfirmEntries.size == 1) {
+            "Yakin hapus '${deleteConfirmEntries.first().name}' secara permanen?"
+        } else {
+            "Yakin hapus ${deleteConfirmEntries.size} akun terpilih secara permanen?"
+        }
         AlertDialog(
-            onDismissRequest = { deleteConfirmEntry = null },
+            onDismissRequest = { deleteConfirmEntries = emptyList() },
             title = { Text("Konfirmasi Hapus") },
-            text = { Text("Yakin hapus '${entry.name}' secara permanen?") },
+            text = { Text(msg) },
             confirmButton = {
                 TextButton(onClick = {
-                    engine.deleteEntry(selectedGame, entry.mode, entry.relativePath)
-                    deleteConfirmEntry = null
+                    deleteConfirmEntries.forEach { entry ->
+                        engine.deleteEntry(selectedGame, entry.mode, entry.relativePath)
+                    }
+                    deleteConfirmEntries = emptyList()
+                    isSelectionMode = false
+                    selectedPaths = emptySet()
                     refreshAll()
                 }) { Text("Hapus") }
             },
-            dismissButton = { TextButton(onClick = { deleteConfirmEntry = null }) { Text("Batal") } }
+            dismissButton = { TextButton(onClick = { deleteConfirmEntries = emptyList() }) { Text("Batal") } }
         )
     }
-}
+} 
