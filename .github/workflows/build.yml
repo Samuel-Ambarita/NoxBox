@@ -23,11 +23,12 @@ jobs:
       - name: Accept Android SDK Licenses
         run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
 
-      - name: Sanitize spaces & remove legacy XML layouts
+      - name: Sanitize spaces & remove legacy NewBlackbox UI
         run: |
           python3 - << 'EOF'
           import pathlib, shutil
           for folder in (
+              'app/src/main/java/top/niunaijun/blackboxa',
               'app/src/main/res/layout',
               'app/src/main/res/menu',
               'app/src/main/res/navigation',
@@ -36,7 +37,7 @@ jobs:
               p = pathlib.Path(folder)
               if p.exists():
                   shutil.rmtree(p)
-                  print('Removed legacy res:', p)
+                  print('Removed legacy:', p)
           for ext in ('*.gradle', '*.kt', '*.xml'):
               for p in pathlib.Path('.').rglob(ext):
                   s = p.read_text(encoding='utf-8', errors='ignore')
