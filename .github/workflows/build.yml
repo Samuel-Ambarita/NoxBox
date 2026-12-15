@@ -23,10 +23,15 @@ jobs:
       - name: Accept Android SDK Licenses
         run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
 
-      - name: Sanitize invisible spaces from mobile copy-paste
+      - name: Sanitize spaces & remove legacy XML layouts
         run: |
           python3 - << 'EOF'
-          import pathlib
+          import pathlib, shutil
+          for folder in ('app/src/main/res/layout', 'app/src/main/res/menu', 'app/src/main/res/navigation'):
+              p = pathlib.Path(folder)
+              if p.exists():
+                  shutil.rmtree(p)
+                  print('Removed legacy res:', p)
           for ext in ('*.gradle', '*.kt', '*.xml'):
               for p in pathlib.Path('.').rglob(ext):
                   s = p.read_text(encoding='utf-8', errors='ignore')
