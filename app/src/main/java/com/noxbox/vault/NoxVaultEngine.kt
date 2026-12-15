@@ -1,0 +1,681 @@
+package com.noxbox.vault
+
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Environment
+import android.util.Base64
+import android.util.Xml
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
+import org.json.JSONObject
+import org.xmlpull.v1.XmlPullParser
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.security.SecureRandom
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
+import javax.crypto.Cipher
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
+import javax.crypto.spec.SecretKeySpec
+
+/**
+ * NoxBox Vault Engine
+ * - Penyimpanan persisten di /storage/emulated/0/NoxBox_Vault/ (aman saat uninstall) + .nomedia
+ * - Terpisah per game (CoC & Hay Day)
+ * - Enkripsi AES-256-GCM per-akun + opsi "Ingat Password" di Android Keystore
+ * - Auto Player Tag (#...) dari higher_env3 & lower_env3 + Deteksi Duplikat
+ * - Multi-Clone (userId 0, 1, 2, ...), Clean Clone, Rename sinkron, Global Search
+ */
+class NoxVaultEngine(
+    private val context: Context,
+    private val virtualPrefsDirProvider: (packageName: String, userId: Int) -> File,
+    private val killVirtualApp: (packageName: String, userId: Int) -> Unit,
+    private val launchVirtualApp: (packageName: String, userId: Int, taskLabel: String) -> Unit,
+    private val installOrUpdateVirtualApp: (packageName: String, userId: Int) -> Boolean,
+    private val getVirtualAppVersionCode: (packageName: String) -> Long
+) {
+    companion object {
+        const val VAULT_FOLDER_NAME = "NoxBox_Vault"
+        private const val TAG_ALPHABET = "0289PYLQGRJCUV"
+        private const val PBKDF2_ITERATIONS = 65536
+        private const val KEY_LENGTH_BITS = 256
+        private const val GCM_TAG_BITS = 128
+
+        private val SCID_FILES = listOf(
+            "com.supercell.id.scid_plugin.ScidPlugin.xml",
+            "com.supercell.id.util.SharedDataStorage.xml",
+            "storage.xml",
+            "storage_new.xml",
+            "SharedDataWhitelist.xml"
+        )
+
+        private val TOKEN_FILES = listOf(
+            "storage_new.xml",
+            "storage.xml"
+        )
+    }
+
+    enum class TargetGame(val label: String, val packageName: String, val dirName: String) {
+        COC("Clash of Clans", "com.supercell.clashofclans", "coc"),
+        HAYDAY("Hay Day", "com.supercell.hayday", "hayday")
+    }
+
+    enum class AccountMode(val label: String, val dirName: String) {
+        SC_ID("SC ID", "scid"),
+        TOKEN("Token", "token")
+    }
+
+    data class CloneProfile(
+        val userId: Int,
+        val displayName: String,
+        val colorHex: String = "#26A69A",
+        val activeAccountName: String = "",
+        val activePlayerTag: String = ""
+    )
+
+    data class VaultEntry(
+        val name: String,
+        val isDirectory: Boolean,
+        val mode: AccountMode,
+        val relativePath: String,
+        val playerTag: String = "",
+        val note: String = "",
+        val accountType: String = "",
+        val isEncrypted: Boolean = true,
+        val activeOnCloneIds: List<Int> = emptyList(),
+        val childCount: Int = 0
+    )
+
+    data class VaultStats(
+        val totalAccounts: Int,
+        val scidCount: Int,
+        val tokenCount: Int,
+        val activeCloneCount: Int
+    )
+
+    data class DuplicateCheckResult(
+        val exists: Boolean,
+        val existingPath: String = "",
+        val existingName: String = ""
+    )
+
+    private val localKeyPrefs by lazy {
+        val masterKey = MasterKey.Builder(context)
+            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+            .build()
+        EncryptedSharedPreferences.create(
+            context,
+            "noxbox_remembered_keys",
+            masterKey,
+            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+        )
+    }
+
+    /**
+     * Root persisten di /storage/emulated/0/NoxBox_Vault/ (sejajar folder Android/)
+     */
+    fun getVaultRoot(): File {
+        val extRoot = Environment.getExternalStorageDirectory()
+        val vault = File(extRoot, VAULT_FOLDER_NAME)
+        if (!vault.exists()) vault.mkdirs()
+        val nomedia = File(vault, ".nomedia")
+        if (!nomedia.exists()) runCatching { nomedia.createNewFile() }
+        return vault
+    }
+
+    private fun getGameModeRoot(game: TargetGame, mode: AccountMode): File {
+        val dir = File(File(getVaultRoot(), game.dirName), mode.dirName)
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    private fun getClonesConfigFile(game: TargetGame): File {
+        val gameDir = File(getVaultRoot(), game.dirName)
+        if (!gameDir.exists()) gameDir.mkdirs()
+        return File(gameDir, "clones_config.json")
+    }
+
+    // --- Clone Management (Clone 0 = Utama/Capture, Clone 1, 2, ...) ---
+
+    fun getClones(game: TargetGame): List<CloneProfile> {
+        val file = getClonesConfigFile(game)
+        if (!file.exists()) {
+            val defaults = listOf(CloneProfile(0, "Clone 0 (Utama)"))
+            saveClones(game, defaults)
+            return defaults
+        }
+        return runCatching {
+            val json = JSONObject(file.readText())
+            val arr = json.getJSONArray("clones")
+            (0 until arr.length()).map { i ->
+                val obj = arr.getJSONObject(i)
+                CloneProfile(
+                    userId = obj.getInt("userId"),
+                    displayName = obj.getString("displayName"),
+                    colorHex = obj.optString("colorHex", "#26A69A"),
+                    activeAccountName = obj.optString("activeAccountName", ""),
+                    activePlayerTag = obj.optString("activePlayerTag", "")
+                )
+            }
+        }.getOrElse { listOf(CloneProfile(0, "Clone 0 (Utama)")) }
+    }
+
+    private fun saveClones(game: TargetGame, clones: List<CloneProfile>) {
+        val arr = org.json.JSONArray()
+        clones.sortedBy { it.userId }.forEach { c ->
+            arr.put(JSONObject().apply {
+                put("userId", c.userId)
+                put("displayName", c.displayName)
+                put("colorHex", c.colorHex)
+                put("activeAccountName", c.activeAccountName)
+                put("activePlayerTag", c.activePlayerTag)
+            })
+        }
+        getClonesConfigFile(game).writeText(JSONObject().put("clones", arr).toString(2))
+    }
+
+    fun addNewClone(game: TargetGame, customName: String = ""): CloneProfile {
+        val current = getClones(game).toMutableList()
+        val nextId = (current.maxOfOrNull { it.userId } ?: 0) + 1
+        val name = customName.ifBlank { "Clone $nextId" }
+        installOrUpdateVirtualApp(game.packageName, nextId)
+        val created = CloneProfile(nextId, name)
+        current.add(created)
+        saveClones(game, current)
+        return created
+    }
+
+    fun editClone(game: TargetGame, userId: Int, newName: String, newColorHex: String) {
+        val updated = getClones(game).map {
+            if (it.userId == userId) it.copy(displayName = newName.trim(), colorHex = newColorHex)
+            else it
+        }
+        saveClones(game, updated)
+    }
+
+    fun cleanClone(game: TargetGame, userId: Int) {
+        killVirtualApp(game.packageName, userId)
+        val prefsDir = virtualPrefsDirProvider(game.packageName, userId)
+        (SCID_FILES + TOKEN_FILES).distinct().forEach { name ->
+            File(prefsDir, name).delete()
+        }
+        val updated = getClones(game).map {
+            if (it.userId == userId) it.copy(activeAccountName = "", activePlayerTag = "")
+            else it
+        }
+        saveClones(game, updated)
+    }
+
+    // --- Version Sync Check (Host Play Store vs Virtual Engine) ---
+
+    fun getHostVersionCode(game: TargetGame): Long? = runCatching {
+        val pm = context.packageManager
+        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageInfo(game.packageName, PackageManager.PackageInfoFlags.of(0))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getPackageInfo(game.packageName, 0)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode
+        else @Suppress("DEPRECATION") info.versionCode.toLong()
+    }.getOrNull()
+
+    fun needsVersionSync(game: TargetGame): Boolean {
+        val hostVer = getHostVersionCode(game) ?: return false
+        val virtualVer = getVirtualAppVersionCode(game.packageName)
+        return hostVer > virtualVer
+    }
+
+    // --- Directory, Search & Stats ---
+
+    fun listEntries(game: TargetGame, mode: AccountMode, relativePath: String = ""): List<VaultEntry> {
+        val dir = resolveSafeDir(game, mode, relativePath)
+        val clones = getClones(game)
+        val children = dir.listFiles()?.toList().orEmpty()
+
+        val folders = children.filter { it.isDirectory && !it.name.startsWith(".") }
+            .sortedBy { it.name.lowercase() }
+            .map { folder ->
+                VaultEntry(
+                    name = folder.name,
+                    isDirectory = true,
+                    mode = mode,
+                    relativePath = buildRelPath(relativePath, folder.name),
+                    childCount = countAccountsRecursive(folder)
+                )
+            }
+
+        val accounts = children.filter { it.isFile && it.extension == "nxb" }
+            .sortedBy { it.nameWithoutExtension.lowercase() }
+            .mapNotNull { file -> parseAccountHeader(file, mode, relativePath, clones) }
+
+        return folders + accounts
+    }
+
+    fun globalSearch(
+        game: TargetGame,
+        query: String,
+        filterMode: AccountMode? = null
+    ): List<VaultEntry> {
+        val q = query.trim().lowercase()
+        val clones = getClones(game)
+        val modes = if (filterMode != null) listOf(filterMode) else AccountMode.values().toList()
+        val results = mutableListOf<VaultEntry>()
+
+        modes.forEach { mode ->
+            val root = getGameModeRoot(game, mode)
+            collectAccountsRecursive(root, root, mode, clones, results)
+        }
+
+        if (q.isEmpty()) return results
+        return results.filter { entry ->
+            entry.name.lowercase().contains(q) ||
+                entry.playerTag.lowercase().contains(q) ||
+                entry.note.lowercase().contains(q) ||
+                entry.relativePath.lowercase().contains(q) ||
+                entry.activeOnCloneIds.any { "clone $it".contains(q) || "c$it".contains(q) }
+        }
+    }
+
+    fun getStats(game: TargetGame): VaultStats {
+        val scid = countAccountsRecursive(getGameModeRoot(game, AccountMode.SC_ID))
+        val token = countAccountsRecursive(getGameModeRoot(game, AccountMode.TOKEN))
+        val activeClones = getClones(game).count { it.activeAccountName.isNotBlank() }
+        return VaultStats(scid + token, scid, token, activeClones)
+    }
+
+    // --- Capture dari Clone 0 + Duplicate Check + Auto Player Tag ---
+
+    fun checkDuplicateInVault(game: TargetGame, playerTag: String): DuplicateCheckResult {
+        if (playerTag.isBlank()) return DuplicateCheckResult(false)
+        val all = globalSearch(game, playerTag)
+        val match = all.firstOrNull { it.playerTag.equals(playerTag, ignoreCase = true) }
+        return if (match != null) {
+            DuplicateCheckResult(true, match.relativePath, match.name)
+        } else {
+            DuplicateCheckResult(false)
+        }
+    }
+
+    fun readActiveTagFromClone0(game: TargetGame): String {
+        val prefsDir = virtualPrefsDirProvider(game.packageName, 0)
+        val storageNew = File(prefsDir, "storage_new.xml")
+        if (!storageNew.exists()) return ""
+        val parsed = parsePlaintextTokenXml(storageNew) ?: return ""
+        return computePlayerTag(parsed.first, parsed.second)
+    }
+
+    fun captureFromClone0(
+        game: TargetGame,
+        mode: AccountMode,
+        folderRelPath: String,
+        accountName: String,
+        manualTag: String = "",
+        note: String = "",
+        password: String,
+        rememberPassword: Boolean
+    ): Result<VaultEntry> = runCatching {
+        val cleanName = sanitizeName(accountName)
+        require(cleanName.isNotEmpty()) { "Nama akun tidak boleh kosong." }
+        require(password.isNotEmpty()) { "Password enkripsi wajib diisi." }
+
+        val prefsDir = virtualPrefsDirProvider(game.packageName, 0)
+        require(prefsDir.exists()) { "Clone 0 belum pernah dijalankan." }
+
+        val tempBundle = ByteArrayOutputStream()
+        var resolvedTag = manualTag.trim().uppercase()
+        var accountType = "SCID_SNAPSHOT"
+
+        ZipOutputStream(tempBundle).use { zos ->
+            val targetFiles = if (mode == AccountMode.SC_ID) SCID_FILES else TOKEN_FILES
+            var count = 0
+            targetFiles.forEach { fileName ->
+                val src = File(prefsDir, fileName)
+                if (src.exists()) {
+                    if (mode == AccountMode.TOKEN && fileName == "storage_new.xml") {
+                        val ids = parsePlaintextTokenXml(src)
+                        if (ids != null) {
+                            accountType = "TOKEN_PLAINTEXT"
+                            if (resolvedTag.isBlank()) {
+                                resolvedTag = computePlayerTag(ids.first, ids.second)
+                            }
+                        } else {
+                            accountType = "TOKEN_ENCRYPTED_SNAPSHOT"
+                        }
+                    }
+                    zos.putNextEntry(ZipEntry(fileName))
+                    zos.write(src.readBytes())
+                    zos.closeEntry()
+                    count++
+                }
+            }
+            require(count > 0) { "Data akun belum ditemukan di Clone 0." }
+        }
+
+        if (resolvedTag.isNotBlank() && !resolvedTag.startsWith("#")) {
+            resolvedTag = "#$resolvedTag"
+        }
+
+        val encryptedPayload = encryptAesGcm(tempBundle.toByteArray(), password)
+        val targetDir = resolveSafeDir(game, mode, folderRelPath)
+        val outFile = File(targetDir, "$cleanName.nxb")
+
+        val wrapperJson = JSONObject().apply {
+            put("name", accountName.trim())
+            put("tag", resolvedTag)
+            put("note", note.trim())
+            put("type", accountType)
+            put("payload", encryptedPayload)
+            put("updatedAt", System.currentTimeMillis())
+        }
+        outFile.writeText(wrapperJson.toString(2))
+
+        val relPath = buildRelPath(folderRelPath, outFile.name)
+        if (rememberPassword) {
+            saveRememberedPassword(game, mode, relPath, password)
+        }
+
+        VaultEntry(
+            name = accountName.trim(),
+            isDirectory = false,
+            mode = mode,
+            relativePath = relPath,
+            playerTag = resolvedTag,
+            note = note.trim(),
+            accountType = accountType
+        )
+    }
+
+    // --- Switch & Launch ke Clone mana saja (0, 1, 2, ...) ---
+
+    fun switchAndLaunch(
+        game: TargetGame,
+        mode: AccountMode,
+        metaRelativePath: String,
+        targetCloneId: Int,
+        password: String,
+        rememberPassword: Boolean = false
+    ): Result<Unit> = runCatching {
+        val file = resolveSafeFile(game, mode, metaRelativePath)
+        require(file.exists()) { "File akun tidak ditemukan." }
+
+        val json = JSONObject(file.readText())
+        val payload = json.getString("payload")
+        val plainZipBytes = decryptAesGcm(payload, password)
+
+        if (rememberPassword) {
+            saveRememberedPassword(game, mode, metaRelativePath, password)
+        }
+
+        killVirtualApp(game.packageName, targetCloneId)
+        Thread.sleep(350)
+
+        val prefsDir = virtualPrefsDirProvider(game.packageName, targetCloneId)
+        if (!prefsDir.exists()) prefsDir.mkdirs()
+
+        if (mode == AccountMode.TOKEN) {
+            File(prefsDir, "com.supercell.id.scid_plugin.ScidPlugin.xml").delete()
+            File(prefsDir, "com.supercell.id.util.SharedDataStorage.xml").delete()
+        }
+
+        ZipInputStream(plainZipBytes.inputStream()).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                val out = File(prefsDir, entry.name)
+                FileOutputStream(out).use { fos ->
+                    zis.copyTo(fos)
+                    fos.fd.sync()
+                }
+                zis.closeEntry()
+                entry = zis.nextEntry
+            }
+        }
+
+        val accName = json.optString("name", file.nameWithoutExtension)
+        val accTag = json.optString("tag", "")
+        val clones = getClones(game).map {
+            if (it.userId == targetCloneId) it.copy(activeAccountName = accName, activePlayerTag = accTag)
+            else it
+        }
+        saveClones(game, clones)
+
+        val label = "${game.label} • C$targetCloneId ($accName)"
+        launchVirtualApp(game.packageName, targetCloneId, label)
+    }
+
+    // --- Rename, Edit, Move, Delete & Remembered Password ---
+
+    fun renameOrEditAccount(
+        game: TargetGame,
+        mode: AccountMode,
+        oldRelPath: String,
+        newName: String,
+        newTag: String,
+        newNote: String
+    ): Result<String> = runCatching {
+        val oldFile = resolveSafeFile(game, mode, oldRelPath)
+        require(oldFile.exists()) { "Akun tidak ditemukan." }
+        val cleanNew = sanitizeName(newName)
+        require(cleanNew.isNotEmpty()) { "Nama baru tidak boleh kosong." }
+
+        val json = JSONObject(oldFile.readText())
+        val normalizedTag = newTag.trim().uppercase().let {
+            if (it.isNotEmpty() && !it.startsWith("#")) "#$it" else it
+        }
+        json.put("name", newName.trim())
+        json.put("tag", normalizedTag)
+        json.put("note", newNote.trim())
+
+        val newFile = File(oldFile.parentFile, "$cleanNew.nxb")
+        if (newFile.absolutePath != oldFile.absolutePath) {
+            require(!newFile.exists()) { "Nama file sudah dipakai di folder ini." }
+            newFile.writeText(json.toString(2))
+            oldFile.delete()
+        } else {
+            oldFile.writeText(json.toString(2))
+        }
+
+        val parentRel = oldRelPath.substringBeforeLast("/", "")
+        val newRel = buildRelPath(parentRel, newFile.name)
+        migrateRememberedPassword(game, mode, oldRelPath, newRel)
+        newRel
+    }
+
+    fun moveAccount(
+        game: TargetGame,
+        mode: AccountMode,
+        oldRelPath: String,
+        targetFolderRelPath: String
+    ): Result<String> = runCatching {
+        val src = resolveSafeFile(game, mode, oldRelPath)
+        val dstDir = resolveSafeDir(game, mode, targetFolderRelPath)
+        val dst = File(dstDir, src.name)
+        require(!dst.exists()) { "Di folder tujuan sudah ada file bernama sama." }
+        src.copyTo(dst)
+        src.delete()
+        val newRel = buildRelPath(targetFolderRelPath, dst.name)
+        migrateRememberedPassword(game, mode, oldRelPath, newRel)
+        newRel
+    }
+
+    fun createFolder(game: TargetGame, mode: AccountMode, parentRelPath: String, folderName: String): Boolean {
+        val clean = sanitizeName(folderName)
+        if (clean.isEmpty()) return false
+        val dir = File(resolveSafeDir(game, mode, parentRelPath), clean)
+        return if (!dir.exists()) dir.mkdirs() else false
+    }
+
+    fun deleteEntry(game: TargetGame, mode: AccountMode, relPath: String): Boolean {
+        val target = resolveSafeFile(game, mode, relPath)
+        if (!target.exists()) return false
+        removeRememberedPassword(game, mode, relPath)
+        return if (target.isDirectory) target.deleteRecursively() else target.delete()
+    }
+
+    fun getRememberedPassword(game: TargetGame, mode: AccountMode, relPath: String): String? =
+        localKeyPrefs.getString(pwdKey(game, mode, relPath), null)
+
+    private fun saveRememberedPassword(game: TargetGame, mode: AccountMode, relPath: String, pwd: String) {
+        localKeyPrefs.edit().putString(pwdKey(game, mode, relPath), pwd).apply()
+    }
+
+    private fun removeRememberedPassword(game: TargetGame, mode: AccountMode, relPath: String) {
+        localKeyPrefs.edit().remove(pwdKey(game, mode, relPath)).apply()
+    }
+
+    private fun migrateRememberedPassword(game: TargetGame, mode: AccountMode, oldRel: String, newRel: String) {
+        val existing = getRememberedPassword(game, mode, oldRel) ?: return
+        removeRememberedPassword(game, mode, oldRel)
+        saveRememberedPassword(game, mode, newRel, existing)
+    }
+
+    private fun pwdKey(game: TargetGame, mode: AccountMode, relPath: String) =
+        "${game.dirName}|${mode.dirName}|$relPath"
+
+    // --- Supercell ID (high, low) -> Player Tag (#...) & AES-256-GCM ---
+
+    fun computePlayerTag(highId: Long, lowId: Long): String {
+        var id = lowId * 256L + highId
+        if (id <= 0L) return ""
+        val sb = StringBuilder()
+        while (id > 0L) {
+            val rem = (id % 14L).toInt()
+            sb.append(TAG_ALPHABET[rem])
+            id /= 14L
+        }
+        return "#" + sb.reverse().toString()
+    }
+
+    private fun encryptAesGcm(plain: ByteArray, password: String): String {
+        val rng = SecureRandom()
+        val salt = ByteArray(16).apply { rng.nextBytes(this) }
+        val iv = ByteArray(12).apply { rng.nextBytes(this) }
+        val key = deriveKey(password, salt)
+
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+        val cipherBytes = cipher.doFinal(plain)
+
+        val packed = ByteArray(salt.size + iv.size + cipherBytes.size)
+        System.arraycopy(salt, 0, packed, 0, salt.size)
+        System.arraycopy(iv, 0, packed, salt.size, iv.size)
+        System.arraycopy(cipherBytes, 0, packed, salt.size + iv.size, cipherBytes.size)
+        return Base64.encodeToString(packed, Base64.NO_WRAP)
+    }
+
+    private fun decryptAesGcm(encoded: String, password: String): ByteArray {
+        val packed = Base64.decode(encoded, Base64.NO_WRAP)
+        val salt = packed.copyOfRange(0, 16)
+        val iv = packed.copyOfRange(16, 28)
+        val cipherBytes = packed.copyOfRange(28, packed.size)
+        val key = deriveKey(password, salt)
+
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+        return cipher.doFinal(cipherBytes)
+    }
+
+    private fun deriveKey(password: String, salt: ByteArray): SecretKeySpec {
+        val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+        val spec = PBEKeySpec(password.toCharArray(), salt, PBKDF2_ITERATIONS, KEY_LENGTH_BITS)
+        return SecretKeySpec(factory.generateSecret(spec).encoded, "AES")
+    }
+
+    private fun parsePlaintextTokenXml(xmlFile: File): Pair<Long, Long>? = runCatching {
+        var higher: Long? = null
+        var lower: Long? = null
+        FileInputStream(xmlFile).use { fis ->
+            val parser = Xml.newPullParser()
+            parser.setInput(fis, "UTF-8")
+            var event = parser.eventType
+            while (event != XmlPullParser.END_DOCUMENT) {
+                if (event == XmlPullParser.START_TAG && parser.name == "string") {
+                    val key = parser.getAttributeValue(null, "name")
+                    val valStr = parser.nextText()
+                    when (key) {
+                        "higher_env3" -> higher = valStr.toLongOrNull()
+                        "lower_env3" -> lower = valStr.toLongOrNull()
+                    }
+                }
+                event = parser.next()
+            }
+        }
+        if (higher != null && lower != null) Pair(higher!!, lower!!) else null
+    }.getOrNull()
+
+    private fun parseAccountHeader(
+        file: File,
+        mode: AccountMode,
+        parentRelPath: String,
+        clones: List<CloneProfile>
+    ): VaultEntry? = runCatching {
+        val json = JSONObject(file.readText())
+        val name = json.optString("name", file.nameWithoutExtension)
+        val activeIds = clones.filter { it.activeAccountName == name }.map { it.userId }
+        VaultEntry(
+            name = name,
+            isDirectory = false,
+            mode = mode,
+            relativePath = buildRelPath(parentRelPath, file.name),
+            playerTag = json.optString("tag", ""),
+            note = json.optString("note", ""),
+            accountType = json.optString("type", ""),
+            activeOnCloneIds = activeIds
+        )
+    }.getOrNull()
+
+    private fun collectAccountsRecursive(
+        root: File,
+        current: File,
+        mode: AccountMode,
+        clones: List<CloneProfile>,
+        out: MutableList<VaultEntry>
+    ) {
+        current.listFiles()?.forEach { f ->
+            if (f.isDirectory && !f.name.startsWith(".")) {
+                collectAccountsRecursive(root, f, mode, clones, out)
+            } else if (f.isFile && f.extension == "nxb") {
+                val relParent = current.relativeTo(root).path.replace("\\", "/")
+                parseAccountHeader(f, mode, relParent, clones)?.let { out.add(it) }
+            }
+        }
+    }
+
+    private fun countAccountsRecursive(dir: File): Int {
+        var count = 0
+        dir.listFiles()?.forEach { f ->
+            if (f.isDirectory && !f.name.startsWith(".")) count += countAccountsRecursive(f)
+            else if (f.isFile && f.extension == "nxb") count++
+        }
+        return count
+    }
+
+    private fun resolveSafeDir(game: TargetGame, mode: AccountMode, relPath: String): File {
+        val root = getGameModeRoot(game, mode)
+        if (relPath.isBlank()) return root
+        val dir = File(root, relPath).canonicalFile
+        require(dir.path.startsWith(root.canonicalPath)) { "Path tidak valid." }
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    private fun resolveSafeFile(game: TargetGame, mode: AccountMode, relPath: String): File {
+        val root = getGameModeRoot(game, mode)
+        val file = File(root, relPath).canonicalFile
+        require(file.path.startsWith(root.canonicalPath)) { "Path tidak valid." }
+        return file
+    }
+
+    private fun buildRelPath(parent: String, child: String): String =
+        if (parent.isBlank()) child else "$parent/$child"
+
+    private fun sanitizeName(raw: String): String =
+        raw.trim().replace(Regex("[\\\\/:*?\"<>|]"), "_")
+}
