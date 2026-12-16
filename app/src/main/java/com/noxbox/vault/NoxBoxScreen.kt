@@ -18,8 +18,12 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.noxbox.vault.NoxVaultEngine.AccountMode
@@ -64,6 +68,8 @@ fun NoxBoxScreen(
     var showImportCsvDialog by remember { mutableStateOf(false) }
     var launchConfirmEntry by remember { mutableStateOf<Pair<VaultEntry, Int>?>(null) }
     var editTarget by remember { mutableStateOf<VaultEntry?>(null) }
+    var decryptTarget by remember { mutableStateOf<VaultEntry?>(null) }
+    var encryptTarget by remember { mutableStateOf<VaultEntry?>(null) }
     var renameFolderTarget by remember { mutableStateOf<VaultEntry?>(null) }
     var moveTargets by remember { mutableStateOf<List<VaultEntry>>(emptyList()) }
     var deleteConfirmEntries by remember { mutableStateOf<List<VaultEntry>>(emptyList()) }
@@ -71,6 +77,7 @@ fun NoxBoxScreen(
     var deleteCloneTarget by remember { mutableStateOf<CloneProfile?>(null) }
 
     fun refreshAll() {
+        engine.syncTagsFromActiveClones(selectedGame)
         clones = engine.getClones(selectedGame)
         stats = engine.getStats(selectedGame)
         updateAvailable = engine.needsVersionSync(selectedGame)
@@ -123,6 +130,17 @@ fun NoxBoxScreen(
                 }
             }
         }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, selectedGame, bottomTab, currentPath, searchQuery, globalFilterMode) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                refreshAll()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     LaunchedEffect(selectedGame, bottomTab, currentPath, searchQuery, globalFilterMode) {
@@ -218,6 +236,23 @@ fun NoxBoxScreen(
                                                     Toast.makeText(context, "Backup disimpan di Download/${file.name}", Toast.LENGTH_LONG).show()
                                                 }.onFailure {
                                                     Toast.makeText(context, "Gagal ekspor: ${it.message}", Toast.LENGTH_LONG).show()
+                                                }
+                                            }
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Ekspor Daftar Akun (.csv)") },
+                                        leadingIcon = { Icon(Icons.Default.Description, contentDescription = null) },
+                                        onClick = {
+                                            showTopMenu = false
+                                            scope.launch {
+                                                isBusy = true
+                                                val res = withContext(Dispatchers.IO) { engine.exportAccountsCsv(selectedGame) }
+                                                isBusy = false
+                                                res.onSuccess { file ->
+                                                    Toast.makeText(context, "CSV disimpan di Download/${file.name}", Toast.LENGTH_LONG).show()
+                                                }.onFailure {
+                                                    Toast.makeText(context, "Gagal ekspor CSV: ${it.message}", Toast.LENGTH_LONG).show()
                                                 }
                                             }
                                         }
@@ -507,7 +542,20 @@ fun NoxBoxScreen(
                                             currentPath = item.relativePath
                                         } else {
                                             val defaultClone = item.activeOnCloneIds.firstOrNull() ?: 0
-                                            launchConfirmEntry = Pair(item, defaultClone)
+                                            val savedPwd = if (item.isEncrypted) engine.getRememberedPassword(selectedGame, item.mode, item.relativePath) else ""
+                                            if (!item.isEncrypted || savedPwd != null) {
+                                                scope.launch {
+                                                    isBusy = true
+                                                    val res = withContext(Dispatchers.IO) {
+                                                        engine.switchAndLaunch(selectedGame, item.mode, item.relativePath, defaultClone, savedPwd.orEmpty(), false)
+                                                    }
+                                                    isBusy = false
+                                                    res.onSuccess { refreshAll() }
+                                                        .onFailure { Toast.makeText(context, "Gagal: ${it.message}", Toast.LENGTH_LONG).show() }
+                                                }
+                                            } else {
+                                                launchConfirmEntry = Pair(item, defaultClone)
+                                            }
                                         }
                                     }
                                 },
@@ -548,9 +596,20 @@ fun NoxBoxScreen(
                                 val sub = if (item.isDirectory) {
                                     "${item.childCount} akun"
                                 } else {
+                                    val playedLabel = if (item.lastPlayedAt > 0L) {
+                                        val mins = (System.currentTimeMillis() - item.lastPlayedAt) / 60000L
+                                        when {
+                                            mins < 1L -> "Baru saja"
+                                            mins < 60L -> "${mins}m lalu"
+                                            mins < 1440L -> "${mins / 60L}j lalu"
+                                            else -> "${mins / 1440L}h lalu"
+                                        }
+                                    } else ""
                                     listOf(
                                         if (searchQuery.isNotBlank()) "[${item.mode.label}]" else "",
+                                        if (item.isEncrypted) "🔒" else "",
                                         item.playerTag,
+                                        playedLabel,
                                         item.note
                                     ).filter { it.isNotBlank() }.joinToString(" • ")
                                 }
@@ -577,7 +636,20 @@ fun NoxBoxScreen(
                                 } else {
                                     IconButton(onClick = {
                                         val defaultClone = item.activeOnCloneIds.firstOrNull() ?: 0
-                                        launchConfirmEntry = Pair(item, defaultClone)
+                                        val savedPwd = if (item.isEncrypted) engine.getRememberedPassword(selectedGame, item.mode, item.relativePath) else ""
+                                        if (!item.isEncrypted || savedPwd != null) {
+                                            scope.launch {
+                                                isBusy = true
+                                                val res = withContext(Dispatchers.IO) {
+                                                    engine.switchAndLaunch(selectedGame, item.mode, item.relativePath, defaultClone, savedPwd.orEmpty(), false)
+                                                }
+                                                isBusy = false
+                                                res.onSuccess { refreshAll() }
+                                                    .onFailure { Toast.makeText(context, "Gagal: ${it.message}", Toast.LENGTH_LONG).show() }
+                                            }
+                                        } else {
+                                            launchConfirmEntry = Pair(item, defaultClone)
+                                        }
                                     }) {
                                         Icon(Icons.Default.PlayArrow, contentDescription = "Mainkan")
                                     }
@@ -600,7 +672,20 @@ fun NoxBoxScreen(
                     clones.forEach { clone ->
                         FilledTonalButton(onClick = {
                             actionTarget = null
-                            launchConfirmEntry = Pair(entry, clone.userId)
+                            val savedPwd = if (entry.isEncrypted) engine.getRememberedPassword(selectedGame, entry.mode, entry.relativePath) else ""
+                            if (!entry.isEncrypted || savedPwd != null) {
+                                scope.launch {
+                                    isBusy = true
+                                    val res = withContext(Dispatchers.IO) {
+                                        engine.switchAndLaunch(selectedGame, entry.mode, entry.relativePath, clone.userId, savedPwd.orEmpty(), false)
+                                    }
+                                    isBusy = false
+                                    res.onSuccess { refreshAll() }
+                                        .onFailure { Toast.makeText(context, "Gagal: ${it.message}", Toast.LENGTH_LONG).show() }
+                                }
+                            } else {
+                                launchConfirmEntry = Pair(entry, clone.userId)
+                            }
                         }) {
                             Text("C${clone.userId}")
                         }
@@ -615,18 +700,28 @@ fun NoxBoxScreen(
                         actionTarget = null
                     })
                 )
-                if (entry.playerTag.isNotBlank()) {
-                    ListItem(
-                        headlineContent = { Text("Salin Tagar (${entry.playerTag})") },
-                        leadingContent = { Icon(Icons.Default.ContentCopy, contentDescription = null) },
-                        modifier = Modifier.combinedClickable(onClick = {
+                ListItem(
+                    headlineContent = {
+                        Text(if (entry.playerTag.isNotBlank()) "Salin Tagar (${entry.playerTag})" else "Isi Tagar (belum ada #Tagar)")
+                    },
+                    leadingContent = {
+                        Icon(
+                            if (entry.playerTag.isNotBlank()) Icons.Default.ContentCopy else Icons.Default.Tag,
+                            contentDescription = null
+                        )
+                    },
+                    modifier = Modifier.combinedClickable(onClick = {
+                        if (entry.playerTag.isNotBlank()) {
                             val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             cb.setPrimaryClip(ClipData.newPlainText("Player Tag", entry.playerTag))
                             Toast.makeText(context, "Tagar ${entry.playerTag} disalin", Toast.LENGTH_SHORT).show()
                             actionTarget = null
-                        })
-                    )
-                }
+                        } else {
+                            editTarget = entry
+                            actionTarget = null
+                        }
+                    })
+                )
                 ListItem(
                     headlineContent = { Text("Pindah ke Folder") },
                     leadingContent = { Icon(Icons.Default.DriveFileMove, contentDescription = null) },
@@ -635,6 +730,25 @@ fun NoxBoxScreen(
                         actionTarget = null
                     })
                 )
+                if (entry.isEncrypted) {
+                    ListItem(
+                        headlineContent = { Text("Hapus Password (Dekripsi Permanen)") },
+                        leadingContent = { Icon(Icons.Default.LockOpen, contentDescription = null) },
+                        modifier = Modifier.combinedClickable(onClick = {
+                            decryptTarget = entry
+                            actionTarget = null
+                        })
+                    )
+                } else {
+                    ListItem(
+                        headlineContent = { Text("Pasang Password (Enkripsi)") },
+                        leadingContent = { Icon(Icons.Default.Lock, contentDescription = null) },
+                        modifier = Modifier.combinedClickable(onClick = {
+                            encryptTarget = entry
+                            actionTarget = null
+                        })
+                    )
+                }
                 ListItem(
                     headlineContent = { Text("Rename / Edit Tagar & Catatan") },
                     leadingContent = { Icon(Icons.Default.Edit, contentDescription = null) },
@@ -696,13 +810,7 @@ fun NoxBoxScreen(
             title = { Text("Buka ${entry.name} di Clone $targetCloneId") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = pwd,
-                        onValueChange = { pwd = it },
-                        label = { Text("Password Enkripsi Akun") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true
-                    )
+                    PasswordField(value = pwd, onValueChange = { pwd = it }, label = "Password Enkripsi Akun")
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(checked = rememberCheck, onCheckedChange = { rememberCheck = it })
                         Text("Ingat password di HP ini")
@@ -766,13 +874,7 @@ fun NoxBoxScreen(
                     OutlinedTextField(value = accName, onValueChange = { accName = it }, label = { Text("Nama Akun") }, singleLine = true)
                     OutlinedTextField(value = tagInput, onValueChange = { tagInput = it }, label = { Text("Tagar (#...)") }, singleLine = true)
                     OutlinedTextField(value = noteInput, onValueChange = { noteInput = it }, label = { Text("Catatan (opsional)") }, singleLine = true)
-                    OutlinedTextField(
-                        value = pwdInput,
-                        onValueChange = { pwdInput = it },
-                        label = { Text("Password Enkripsi (otomatis diingat)") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true
-                    )
+                    PasswordField(value = pwdInput, onValueChange = { pwdInput = it }, label = "Password Enkripsi (opsional)")
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(checked = rememberPwd, onCheckedChange = { rememberPwd = it })
                         Text("Ingat & jadikan password default")
@@ -826,13 +928,7 @@ fun NoxBoxScreen(
                         minLines = 4,
                         maxLines = 8
                     )
-                    OutlinedTextField(
-                        value = pwdInput,
-                        onValueChange = { pwdInput = it },
-                        label = { Text("Password Enkripsi") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        singleLine = true
-                    )
+                    PasswordField(value = pwdInput, onValueChange = { pwdInput = it }, label = "Password Enkripsi (opsional)")
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(checked = rememberPwd, onCheckedChange = { rememberPwd = it })
                         Text("Ingat password di HP ini")
@@ -993,6 +1089,64 @@ fun NoxBoxScreen(
         )
     }
 
+
+
+    encryptTarget?.let { entry ->
+        var pwd by remember(entry.relativePath) { mutableStateOf("") }
+        var rememberCheck by remember { mutableStateOf(true) }
+        AlertDialog(
+            onDismissRequest = { encryptTarget = null },
+            title = { Text("Pasang Password '${entry.name}'") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PasswordField(value = pwd, onValueChange = { pwd = it }, label = "Password Enkripsi Baru")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = rememberCheck, onCheckedChange = { rememberCheck = it })
+                        Text("Ingat password di HP ini")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    engine.encryptAccountInPlace(selectedGame, entry.mode, entry.relativePath, pwd, rememberCheck)
+                        .onSuccess {
+                            encryptTarget = null
+                            refreshAll()
+                            Toast.makeText(context, "Akun berhasil dienkripsi!", Toast.LENGTH_SHORT).show()
+                        }
+                        .onFailure { Toast.makeText(context, "Gagal: ${it.message}", Toast.LENGTH_LONG).show() }
+                }) { Text("Enkripsi") }
+            },
+            dismissButton = { TextButton(onClick = { encryptTarget = null }) { Text("Batal") } }
+        )
+    }
+
+    decryptTarget?.let { entry ->
+        var pwd by remember(entry.relativePath) { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { decryptTarget = null },
+            title = { Text("Hapus Password '${entry.name}'") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Akun akan didekripsi permanen agar bisa 1-tap langsung main tanpa password.", style = MaterialTheme.typography.bodySmall)
+                    PasswordField(value = pwd, onValueChange = { pwd = it }, label = "Password Saat Ini")
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    engine.decryptAccountInPlace(selectedGame, entry.mode, entry.relativePath, pwd)
+                        .onSuccess {
+                            decryptTarget = null
+                            refreshAll()
+                            Toast.makeText(context, "Password dihapus (dekripsi permanen berhasil)!", Toast.LENGTH_SHORT).show()
+                        }
+                        .onFailure { Toast.makeText(context, "Password salah / gagal: ${it.message}", Toast.LENGTH_LONG).show() }
+                }) { Text("Dekripsi") }
+            },
+            dismissButton = { TextButton(onClick = { decryptTarget = null }) { Text("Batal") } }
+        )
+    }
+
     editTarget?.let { entry ->
         var newName by remember { mutableStateOf(entry.name) }
         var newTag by remember { mutableStateOf(entry.playerTag) }
@@ -1042,4 +1196,28 @@ fun NoxBoxScreen(
             dismissButton = { TextButton(onClick = { deleteConfirmEntries = emptyList() }) { Text("Batal") } }
         )
     }
-} 
+}
+
+@Composable
+private fun PasswordField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String
+) {
+    var visible by remember { mutableStateOf(false) }
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label) },
+        visualTransformation = if (visible) VisualTransformation.None else PasswordVisualTransformation(),
+        trailingIcon = {
+            IconButton(onClick = { visible = !visible }) {
+                Icon(
+                    imageVector = if (visible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                    contentDescription = if (visible) "Sembunyikan password" else "Tampilkan password"
+                )
+            }
+        },
+        singleLine = true
+    )
+}

@@ -1,6 +1,8 @@
 package com.noxbox.vault
 
+import android.app.Service
 import android.content.Intent
+import android.os.IBinder
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -42,6 +44,7 @@ class NoxBoxActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ensureAllFilesPermission()
+        runCatching { startService(Intent(this, NoxCleanupService::class.java)) }
 
         setContent {
             val engine = remember {
@@ -69,8 +72,19 @@ class NoxBoxActivity : ComponentActivity() {
                                 showToast(msg)
                                 throw IllegalStateException(msg)
                             }
+                            Thread.sleep(300)
                         }
-                        BlackBoxCore.get().launchApk(packageName, userId)
+                        var launched = BlackBoxCore.get().launchApk(packageName, userId)
+                        if (!launched) {
+                            try { BlackBoxCore.get().stopPackage(packageName, userId) } catch (_: Throwable) {}
+                            Thread.sleep(300)
+                            launched = BlackBoxCore.get().launchApk(packageName, userId)
+                        }
+                        if (!launched) {
+                            val msg = "Gagal meluncurkan $packageName di Clone $userId."
+                            showToast(msg)
+                            throw IllegalStateException(msg)
+                        }
                     },
                     installOrUpdateVirtualApp = { packageName, userId ->
                         try {
@@ -125,6 +139,45 @@ class NoxBoxActivity : ComponentActivity() {
                 startActivity(intent)
             } catch (_: Throwable) {
                 startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        if (isFinishing) {
+            NoxCleanupService.shutdownBlackBox(applicationContext)
+        }
+        super.onDestroy()
+    }
+}
+
+class NoxCleanupService : Service() {
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_NOT_STICKY
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        shutdownBlackBox(applicationContext)
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
+    }
+
+    companion object {
+        fun shutdownBlackBox(context: android.content.Context) {
+            runCatching {
+                val core = BlackBoxCore.get()
+                for (userId in 0..10) {
+                    runCatching { core.stopPackage("com.supercell.clashofclans", userId) }
+                    runCatching { core.stopPackage("com.supercell.hayday", userId) }
+                }
+            }
+            runCatching {
+                context.stopService(
+                    Intent().setClassName(context.packageName, "top.niunaijun.blackbox.core.system.DaemonService")
+                )
+            }
+            runCatching {
+                context.stopService(Intent(context, NoxCleanupService::class.java))
             }
         }
     }
