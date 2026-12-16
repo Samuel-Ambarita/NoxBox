@@ -24,12 +24,18 @@
         <activity
             android:name="com.noxbox.vault.NoxBoxActivity"
             android:exported="true"
-            android:launchMode="singleTask">
+            android:launchMode="singleTask"
+            android:taskAffinity="com.noxbox.vault.manager">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <service
+            android:name="com.noxbox.vault.NoxCleanupService"
+            android:exported="false"
+            android:stopWithTask="false" />
 
     </application>
 
