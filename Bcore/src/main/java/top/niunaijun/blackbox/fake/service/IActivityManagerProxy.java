@@ -354,6 +354,19 @@ public class IActivityManagerProxy extends ClassInvocationStub {
 
             int userId = intent.getIntExtra("_B_|_UserId", -1);
             userId = userId == -1 ? BActivityThread.getUserId() : userId;
+
+            // System WebView / Chrome isolated & sandboxed renderer services must bind directly
+            // to the real system ActivityManagerService with host callingPackage intact.
+            String targetPkg = intent.getComponent() != null
+                    ? intent.getComponent().getPackageName()
+                    : intent.getPackage();
+            if (isWebViewOrChromePackage(targetPkg)) {
+                if (callingPackageIndex >= 0 && callingPackageIndex < args.length && args[callingPackageIndex] instanceof String) {
+                    args[callingPackageIndex] = BlackBoxCore.getHostPkg();
+                }
+                return method.invoke(who, args);
+            }
+
             ResolveInfo resolveInfo = BlackBoxCore.getBPackageManager().resolveService(intent, 0, resolvedType, userId);
             if (resolveInfo != null || AppSystemEnv.isOpenPackage(intent.getComponent())) {
                 Intent proxyIntent = BlackBoxCore.getBActivityManager().bindService(intent,
@@ -395,6 +408,14 @@ public class IActivityManagerProxy extends ClassInvocationStub {
             Slog.e(TAG, "BindServiceCommon: Unexpected error", e);
             return method.invoke(who, args);
         }
+    }
+
+    private static boolean isWebViewOrChromePackage(String packageName) {
+        if (packageName == null) return false;
+        return packageName.startsWith("com.google.android.webview")
+                || packageName.equals("com.android.webview")
+                || packageName.equals("com.huawei.webview")
+                || packageName.startsWith("com.android.chrome");
     }
 
     private static int getFlagsIndex(Object[] args) {
@@ -440,9 +461,14 @@ public class IActivityManagerProxy extends ClassInvocationStub {
     public static class BindIsolatedService extends MethodHook {
         @Override
         protected Object hook(Object who, Method method, Object[] args) throws Throwable {
-            
-            args[6] = null;
-            return BindServiceCommon(who,method,args,7);
+            Intent intent = args != null && args.length > 2 && args[2] instanceof Intent ? (Intent) args[2] : null;
+            String targetPkg = intent != null
+                    ? (intent.getComponent() != null ? intent.getComponent().getPackageName() : intent.getPackage())
+                    : null;
+            if (!isWebViewOrChromePackage(targetPkg)) {
+                args[6] = null;
+            }
+            return BindServiceCommon(who, method, args, 7);
         }
 
         @Override

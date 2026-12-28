@@ -10,6 +10,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -51,6 +52,7 @@ fun NoxBoxScreen(
 
     var entries by remember { mutableStateOf<List<VaultEntry>>(emptyList()) }
     var clones by remember { mutableStateOf<List<CloneProfile>>(emptyList()) }
+    var targetSwitchCloneId by remember { mutableStateOf(0) }
     var stats by remember { mutableStateOf(NoxVaultEngine.VaultStats(0, 0, 0, 0)) }
     var updateAvailable by remember { mutableStateOf(false) }
     var isBusy by remember { mutableStateOf(false) }
@@ -339,6 +341,29 @@ fun NoxBoxScreen(
                         singleLine = true
                     )
 
+                    if (clones.isNotEmpty()) {
+                        LazyRow(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            item {
+                                Text(
+                                    "Target:",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            items(clones, key = { it.userId }) { clone ->
+                                FilterChip(
+                                    selected = targetSwitchCloneId == clone.userId,
+                                    onClick = { targetSwitchCloneId = clone.userId },
+                                    label = { Text("C${clone.userId}") }
+                                )
+                            }
+                        }
+                    }
+
                     if (searchQuery.isNotBlank()) {
                         Row(
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
@@ -413,7 +438,7 @@ fun NoxBoxScreen(
                     ExtendedFloatingActionButton(
                         onClick = { showCaptureDialog = true },
                         icon = { Icon(Icons.Default.Save, contentDescription = null) },
-                        text = { Text("Capture Clone 0") }
+                        text = { Text("Capture C$targetSwitchCloneId") }
                     )
                 }
             }
@@ -504,6 +529,25 @@ fun NoxBoxScreen(
                                             Toast.makeText(context, "${clone.displayName} dibersihkan", Toast.LENGTH_SHORT).show()
                                         }
                                     )
+                                    DropdownMenuItem(
+                                        text = { Text("Buat Akun Baru (Clean & Buka)") },
+                                        leadingIcon = { Icon(Icons.Default.PersonAdd, contentDescription = null) },
+                                        onClick = {
+                                            cloneMenuExpanded = false
+                                            scope.launch {
+                                                isBusy = true
+                                                val res = withContext(Dispatchers.IO) {
+                                                    engine.cleanClone(selectedGame, clone.userId)
+                                                    engine.launchClone(selectedGame, clone.userId)
+                                                }
+                                                isBusy = false
+                                                refreshAll()
+                                                res.onFailure {
+                                                    Toast.makeText(context, it.message ?: "Gagal membuka Clone", Toast.LENGTH_LONG).show()
+                                                }
+                                            }
+                                        }
+                                    )
                                     if (clone.userId > 0) {
                                         DropdownMenuItem(
                                             text = { Text("Hapus Clone") },
@@ -541,7 +585,7 @@ fun NoxBoxScreen(
                                         if (item.isDirectory) {
                                             currentPath = item.relativePath
                                         } else {
-                                            val defaultClone = item.activeOnCloneIds.firstOrNull() ?: 0
+                                            val defaultClone = if (clones.any { it.userId == targetSwitchCloneId }) targetSwitchCloneId else 0
                                             val savedPwd = if (item.isEncrypted) engine.getRememberedPassword(selectedGame, item.mode, item.relativePath) else ""
                                             if (!item.isEncrypted || savedPwd != null) {
                                                 scope.launch {
@@ -635,7 +679,7 @@ fun NoxBoxScreen(
                                     }
                                 } else {
                                     IconButton(onClick = {
-                                        val defaultClone = item.activeOnCloneIds.firstOrNull() ?: 0
+                                        val defaultClone = if (clones.any { it.userId == targetSwitchCloneId }) targetSwitchCloneId else 0
                                         val savedPwd = if (item.isEncrypted) engine.getRememberedPassword(selectedGame, item.mode, item.relativePath) else ""
                                         if (!item.isEncrypted || savedPwd != null) {
                                             scope.launch {
@@ -839,10 +883,11 @@ fun NoxBoxScreen(
         )
     }
 
-    // Dialog Capture dari Clone 0 (auto-deteksi tagar, nama/email SCID, & default password)
+    // Dialog Capture dari Clone terpilih (auto-deteksi tagar, nama/email SCID, & default password)
     if (showCaptureDialog) {
         val mode = if (bottomTab == 0) AccountMode.SC_ID else AccountMode.TOKEN
-        val hint = remember(selectedGame, mode) { engine.readActiveHintFromClone0(selectedGame) }
+        val captureCloneId = if (clones.any { it.userId == targetSwitchCloneId }) targetSwitchCloneId else 0
+        val hint = remember(selectedGame, mode, captureCloneId) { engine.readActiveHintFromClone0(selectedGame, captureCloneId) }
         val dupCheck = remember(hint.playerTag) { engine.checkDuplicateInVault(selectedGame, hint.playerTag) }
         val defaultPwd = remember { engine.getDefaultVaultPassword() }
 
@@ -854,12 +899,12 @@ fun NoxBoxScreen(
 
         AlertDialog(
             onDismissRequest = { showCaptureDialog = false },
-            title = { Text("Capture Sesi Clone 0 (${mode.label})") },
+            title = { Text("Capture Sesi Clone $captureCloneId (${mode.label})") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (!hint.hasSession) {
                         Text(
-                            "Belum ada sesi login di Clone 0. Tap 'Buka Clone 0' dulu, login akunmu, lalu kembali ke sini.",
+                            "Belum ada sesi login di Clone $captureCloneId. Tap 'Buka Clone $captureCloneId' dulu, login akunmu, lalu kembali ke sini.",
                             color = MaterialTheme.colorScheme.tertiary,
                             style = MaterialTheme.typography.bodySmall
                         )
@@ -888,14 +933,14 @@ fun NoxBoxScreen(
                             showCaptureDialog = false
                             scope.launch {
                                 isBusy = true
-                                val res = withContext(Dispatchers.IO) { engine.launchClone(selectedGame, 0) }
+                                val res = withContext(Dispatchers.IO) { engine.launchClone(selectedGame, captureCloneId) }
                                 isBusy = false
-                                res.onFailure { Toast.makeText(context, it.message ?: "Gagal membuka Clone 0", Toast.LENGTH_LONG).show() }
+                                res.onFailure { Toast.makeText(context, it.message ?: "Gagal membuka Clone $captureCloneId", Toast.LENGTH_LONG).show() }
                             }
-                        }) { Text("Buka Clone 0") }
+                        }) { Text("Buka Clone $captureCloneId") }
                     }
                     TextButton(onClick = {
-                        engine.captureFromClone0(selectedGame, mode, currentPath, accName, tagInput, noteInput, pwdInput, rememberPwd)
+                        engine.captureFromClone0(selectedGame, mode, currentPath, accName, tagInput, noteInput, pwdInput, rememberPwd, captureCloneId)
                             .onSuccess {
                                 showCaptureDialog = false
                                 refreshAll()

@@ -300,6 +300,22 @@ public class PackageManagerCompat {
         ai.dataDir = BEnvironment.getDataDir(ai.packageName, userId).getAbsolutePath();
         if (!p.installOption.isFlag(InstallOption.FLAG_SYSTEM)) {
             ai.nativeLibraryDir = BEnvironment.getAppLibDir(ai.packageName).getAbsolutePath();
+        } else {
+            // Preserve host split APKs & native libs for Play Store App Bundles (e.g. Hay Day / CoC)
+            try {
+                ApplicationInfo hostAi = BlackBoxCore.getPackageManager().getApplicationInfo(p.packageName, 0);
+                if (hostAi != null) {
+                    ai.splitSourceDirs = hostAi.splitSourceDirs;
+                    ai.splitPublicSourceDirs = hostAi.splitPublicSourceDirs;
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        ai.splitNames = hostAi.splitNames;
+                    }
+                    if (hostAi.nativeLibraryDir != null) {
+                        ai.nativeLibraryDir = hostAi.nativeLibraryDir;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
         }
         ai.processName = BPackageManagerService.fixProcessName(p.packageName, ai.packageName);
         ai.publicSourceDir = sourceDir;

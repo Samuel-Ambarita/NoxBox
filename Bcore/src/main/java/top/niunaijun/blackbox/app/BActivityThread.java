@@ -389,7 +389,11 @@ public class BActivityThread extends IBActivityThread.Stub {
             }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            WebView.setDataDirectorySuffix(getUserId() + ":" + packageName + ":" + processName);
+            try {
+                String safeProcess = processName != null ? processName.replace(":", "_") : "main";
+                WebView.setDataDirectorySuffix(getUserId() + "_" + packageName + "_" + safeProcess);
+            } catch (Throwable ignored) {
+            }
         }
 
         VirtualRuntime.setupRuntime(processName, applicationInfo);

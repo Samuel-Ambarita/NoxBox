@@ -65,6 +65,16 @@ class NoxVaultEngine(
             "storage_new.xml",
             "storage.xml"
         )
+
+        private val SCID_STORAGE_KEYS = setOf(
+            "SCIDProdAccounts",
+            "SCIDProdCurrentAccount",
+            "SCIDProdHasUsedSupercellAccount",
+            "GameSCIDSocial",
+            "SCIDGuestHigh",
+            "SCIDGuestLow",
+            "SCIDGuestPass"
+        )
     }
 
     enum class TargetGame(val label: String, val packageName: String, val dirName: String) {
@@ -231,15 +241,33 @@ class NoxVaultEngine(
 
     fun cleanClone(game: TargetGame, userId: Int) {
         killVirtualApp(game.packageName, userId)
-        val prefsDir = virtualPrefsDirProvider(game.packageName, userId)
-        (SCID_FILES + TOKEN_FILES).distinct().forEach { name ->
-            File(prefsDir, name).delete()
-        }
+        wipeCloneAppData(game.packageName, userId)
         val updated = getClones(game).map {
             if (it.userId == userId) it.copy(activeAccountName = "", activePlayerTag = "", activeRelPath = "", activeMode = "")
             else it
         }
         saveClones(game, updated)
+    }
+
+    /**
+     * Membersihkan seluruh sesi game & cache WebView (shared_prefs, files, databases,
+     * no_backup, cache, app_webview*) agar akun baru / token benar-benar bersih dari sesi SCID lama.
+     */
+    private fun wipeCloneAppData(packageName: String, userId: Int) {
+        val prefsDir = virtualPrefsDirProvider(packageName, userId)
+        val appDataDir = prefsDir.parentFile ?: return
+        if (!appDataDir.exists()) return
+
+        listOf("shared_prefs", "files", "databases", "no_backup", "cache", "code_cache").forEach { sub ->
+            val dir = File(appDataDir, sub)
+            if (dir.exists()) dir.deleteRecursively()
+        }
+        appDataDir.listFiles()?.forEach { f ->
+            if (f.isDirectory && f.name.startsWith("app_webview")) {
+                f.deleteRecursively()
+            }
+        }
+        prefsDir.mkdirs()
     }
 
     fun deleteClone(game: TargetGame, userId: Int): Result<Unit> = runCatching {
@@ -397,8 +425,8 @@ class NoxVaultEngine(
     fun readActiveTagFromClone0(game: TargetGame): String =
         readActiveHintFromClone0(game).playerTag
 
-    fun readActiveHintFromClone0(game: TargetGame): CaptureHint {
-        val prefsDir = virtualPrefsDirProvider(game.packageName, 0)
+    fun readActiveHintFromClone0(game: TargetGame, sourceCloneId: Int = 0): CaptureHint {
+        val prefsDir = virtualPrefsDirProvider(game.packageName, sourceCloneId)
         if (!prefsDir.exists()) return CaptureHint()
 
         val hasAnyFile = (SCID_FILES + TOKEN_FILES).distinct().any { File(prefsDir, it).exists() }
@@ -427,14 +455,15 @@ class NoxVaultEngine(
         manualTag: String = "",
         note: String = "",
         password: String,
-        rememberPassword: Boolean
+        rememberPassword: Boolean,
+        sourceCloneId: Int = 0
     ): Result<VaultEntry> = runCatching {
         val fallbackName = "${game.dirName.uppercase()}_${getStats(game).totalAccounts + 1}"
         val effectiveName = accountName.trim().ifBlank { fallbackName }
         val cleanName = sanitizeName(effectiveName)
 
-        val prefsDir = virtualPrefsDirProvider(game.packageName, 0)
-        require(prefsDir.exists()) { "Clone 0 belum pernah dijalankan." }
+        val prefsDir = virtualPrefsDirProvider(game.packageName, sourceCloneId)
+        require(prefsDir.exists()) { "Clone $sourceCloneId belum pernah dijalankan." }
 
         val tempBundle = ByteArrayOutputStream()
         var resolvedTag = manualTag.trim().uppercase()
@@ -457,13 +486,19 @@ class NoxVaultEngine(
             targetFiles.forEach { fileName ->
                 val src = File(prefsDir, fileName)
                 if (src.exists()) {
+                    val rawBytes = src.readBytes()
+                    val finalBytes = if (mode == AccountMode.TOKEN && fileName in TOKEN_FILES) {
+                        stripScidKeysFromStorageXml(rawBytes)
+                    } else {
+                        rawBytes
+                    }
                     zos.putNextEntry(ZipEntry(fileName))
-                    zos.write(src.readBytes())
+                    zos.write(finalBytes)
                     zos.closeEntry()
                     count++
                 }
             }
-            require(count > 0) { "Data akun belum ditemukan di Clone 0. Buka & login di Clone 0 terlebih dahulu." }
+            require(count > 0) { "Data akun belum ditemukan di Clone $sourceCloneId. Buka & login di Clone $sourceCloneId terlebih dahulu." }
         }
 
         if (resolvedTag.isNotBlank() && !resolvedTag.startsWith("#")) {
@@ -625,6 +660,10 @@ class NoxVaultEngine(
                 append("    <string name=\"pass_token\">${escapeXml(passToken)}</string>\n")
                 if (normalizedTag.isNotBlank()) {
                     append("    <string name=\"player_tag\">${escapeXml(normalizedTag)}</string>\n")
+                    decodePlayerTag(normalizedTag)?.let { (highId, lowId) ->
+                        append("    <string name=\"higher_env3\">$highId</string>\n")
+                        append("    <string name=\"lower_env3\">$lowId</string>\n")
+                    }
                 }
                 append("</map>\n")
             }
@@ -700,20 +739,32 @@ class NoxVaultEngine(
         Thread.sleep(350)
 
         val prefsDir = virtualPrefsDirProvider(game.packageName, targetCloneId)
-        if (!prefsDir.exists()) prefsDir.mkdirs()
-
-        if (mode == AccountMode.TOKEN) {
-            File(prefsDir, "com.supercell.id.scid_plugin.ScidPlugin.xml").delete()
-            File(prefsDir, "com.supercell.id.util.SharedDataStorage.xml").delete()
-        }
+        wipeCloneAppData(game.packageName, targetCloneId)
 
         var extractedCount = 0
         ZipInputStream(plainZipBytes.inputStream()).use { zis ->
             var entry = zis.nextEntry
             while (entry != null) {
-                val out = File(prefsDir, entry.name)
+                val entryName = File(entry.name).name
+                if (mode == AccountMode.TOKEN && entryName in listOf(
+                        "com.supercell.id.scid_plugin.ScidPlugin.xml",
+                        "com.supercell.id.util.SharedDataStorage.xml",
+                        "SharedDataWhitelist.xml"
+                    )
+                ) {
+                    zis.closeEntry()
+                    entry = zis.nextEntry
+                    continue
+                }
+                val out = File(prefsDir, entryName)
+                val rawBytes = zis.readBytes()
+                val finalBytes = if (mode == AccountMode.TOKEN && entryName in TOKEN_FILES) {
+                    stripScidKeysFromStorageXml(rawBytes)
+                } else {
+                    rawBytes
+                }
                 FileOutputStream(out).use { fos ->
-                    zis.copyTo(fos)
+                    fos.write(finalBytes)
                     fos.fd.sync()
                 }
                 extractedCount++
@@ -939,6 +990,29 @@ class NoxVaultEngine(
         }
         return "#" + sb.reverse().toString()
     }
+
+    fun decodePlayerTag(tag: String): Pair<Long, Long>? {
+        val clean = tag.trim().uppercase().removePrefix("#")
+        if (clean.isEmpty()) return null
+        var id = 0L
+        for (ch in clean) {
+            val idx = TAG_ALPHABET.indexOf(ch)
+            if (idx < 0) return null
+            id = id * 14L + idx
+        }
+        if (id <= 0L) return null
+        return Pair(id % 256L, id / 256L)
+    }
+
+    private fun stripScidKeysFromStorageXml(xmlBytes: ByteArray): ByteArray = runCatching {
+        var text = xmlBytes.toString(Charsets.UTF_8)
+        for (key in SCID_STORAGE_KEYS) {
+            val quoted = Regex.escape(key)
+            text = text.replace(Regex("""[ \t]*<\w+\s+name="$quoted"[^>]*/>[ \t]*\r?\n?"""), "")
+            text = text.replace(Regex("""[ \t]*<(\w+)\s+name="$quoted"[^>]*>[\s\S]*?</\1>[ \t]*\r?\n?"""), "")
+        }
+        text.toByteArray(Charsets.UTF_8)
+    }.getOrDefault(xmlBytes)
 
     private fun encryptAesGcm(plain: ByteArray, password: String): String {
         val rng = SecureRandom()
