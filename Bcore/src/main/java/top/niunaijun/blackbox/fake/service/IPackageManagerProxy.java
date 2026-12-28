@@ -135,6 +135,13 @@ public class IPackageManagerProxy extends BinderInvocationStub {
             
             
             if ("com.android.vending".equals(packageName)) {
+                try {
+                    Object realInfo = method.invoke(who, args);
+                    if (realInfo != null) {
+                        return realInfo;
+                    }
+                } catch (Throwable ignored) {
+                }
                 return createFakeGooglePlayServicesPackageInfo();
             }
             
