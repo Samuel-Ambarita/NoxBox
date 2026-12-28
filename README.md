@@ -1,89 +1,75 @@
-# BlackBox - Virtual Engine
+# NoxBox — Multi-Account & Clone Vault (Clash of Clans & Hay Day)
 
-<p align="center">
-  <img src="assets/usage.gif" alt="BlackBox Banner" width="100%"/>
-</p>
+**NoxBox** adalah aplikasi manajemen multi-akun dan multi-clone Android berbasis mesin virtual **BlackBox (`Bcore`)** yang dirancang khusus untuk **Clash of Clans** (`com.supercell.clashofclans`) dan **Hay Day** (`com.supercell.hayday`) tanpa memerlukan akses root.
 
-BlackBox is a virtual engine that allows you to clone and run virtual applications on Android devices without installing APKs. This project works on Android 5.0 to 14.0+ and supports multiple architectures (ARM64, ARMv7, x86).
+---
 
-## Overview
+## Fitur Utama
 
-This enhanced edition includes bug fixes, stability improvements, and Android 14+ compatibility tailored for modern devices.
+* **Dual Mode (SC ID & Token):** Mengelola akun Supercell ID dan akun Token secara terpisah dengan isolasi sesi & pembersihan key SC ID pada mode Token.
+* **Ganti Akun Cepat (Multi-Clone):**
+  * **Target Clone Bar (`C0`, `C1`, `C2`, ...):** 1-tap langsung *switch & launch* ke clone yang dipilih.
+  * **Buat Akun Baru (Clean & Buka):** Menghapus total sesi lama (`shared_prefs`, `files`, `databases`, `app_webview*`) sebelum membuka game agar akun baru bersih dari sisa sesi SC ID.
+  * **Kelola Clone:** Tambah clone, buka, edit nama, clean sesi, dan hapus clone (`C1+`).
+* **Capture & Deteksi Otomatis:**
+  * Capture sesi aktif dari clone mana saja (`Capture C<id>`).
+  * Deteksi otomatis `#Tagar` pemain (`higher_env3`/`lower_env3`), saran nama/email SC ID, dan deteksi duplikat `#Tagar`.
+* **Organisasi 50+ Akun:**
+  * Sub-folder (buat, rename, hapus), pindah folder satuan maupun massal (*checklist multi-select*).
+  * Pencarian global berdasarkan nama, `#tagar`, catatan, folder, atau clone aktif, disertai filter **Semua / SC ID / Token**.
+* **Keamanan Vault:**
+  * Enkripsi opsional **AES-256-GCM** per akun (`.nxb`) dengan fitur **Ingat Password** di Android Keystore (`EncryptedSharedPreferences`).
+  * Penyimpanan persisten di `/storage/emulated/0/NoxBox_Vault/` (aman meskipun aplikasi di-uninstall).
+* **Backup, Ekspor & Impor:**
+  * Ekspor/Impor backup vault (`.zip`) dan ekspor daftar akun (`.csv`) ke folder `Download`.
+  * Impor Token CSV (`Name,ID,PassToken`) lewat tempel teks atau pilih file `.csv`.
+* **Sinkronisasi Versi Game:** Deteksi otomatis jika versi Clash of Clans / Hay Day di HP utama lebih baru dari versi di clone.
 
-### Key Features
+---
 
-*   **Virtual App Cloning**: Run multiple instances of applications.
-*   **Sandboxed Environment**: Isolated process execution.
-*   **No Root Required**: Runs entirely in userspace.
-*   **Multi-Architecture**: Support for 32-bit and 64-bit apps.
-*   **Device Spoofing**: Modify device information for virtual apps.
-*   **Fake Location**: Spoof GPS coordinates.
+## Struktur Penyimpanan Vault
 
-## Requirements
+Seluruh data backup tersimpan di **Penyimpanan Internal** (tanpa root):
 
-*   **Android Version**: Android 5.0 (API 21) or higher.
-*   **RAM**: 2GB minimum recommended.
-*   **Architecture**: ARMv7a, ARM64-v8a, x86.
+```text
+/storage/emulated/0/NoxBox_Vault/
+├── .nomedia
+├── coc/
+│   ├── clones_config.json
+│   ├── scid/                  # Akun SC ID (.nxb & sub-folder)
+│   └── token/                 # Akun Token (.nxb & sub-folder)
+└── hayday/
+    ├── clones_config.json
+    ├── scid/                  # Akun SC ID (.nxb & sub-folder)
+    └── token/                 # Akun Token (.nxb & sub-folder)
+```
 
-## Build Instructions
+---
 
-### Prerequisites
-*   Android Studio (Arctic Fox or newer)
-*   JDK 17
-*   Android SDK 34+
-*   NDK (Version 29.0.13846066)
+## Build & Signing (GitHub Actions)
 
-### Building from Source
+Build APK dijalankan otomatis melalui [build.yml](.github/workflows/build.yml).
+
+### Repository Secrets untuk Release APK (Agar Update Tidak Bentrok Signature)
+Tambahkan 4 secret berikut di **Settings → Secrets and variables → Actions**:
+* `KEYSTORE_BASE64` — isi base64 dari file `.jks`
+* `KEYSTORE_PASSWORD` — password keystore
+* `KEY_ALIAS` — alias key di dalam `.jks`
+* `KEY_PASSWORD` — password alias key
+
+> Jika secret di atas belum diisi, workflow akan membangun **Debug APK** (`assembleDebug`).
+
+### Build Lokal (Opsional)
+Prasyarat: JDK 21, Android SDK 35, NDK `29.0.13846066`.
 
 ```bash
-# Clone the repository
-git clone https://github.com/your-repo/NewBlackbox.git
-cd NewBlackbox
-
-# Build Debug APK
 ./gradlew assembleDebug
-
-# Build Release APK
 ./gradlew assembleRelease
 ```
 
-## Integration
+---
 
-To use BlackBox Core in your own project, add the AAR dependency:
+## Kredit & Lisensi
 
-```gradle
-dependencies {
-    implementation fileTree(dir: "libs", include: ["*.aar"])
-}
-```
-
-Refer to `Docs.md` for detailed API documentation.
-
-## Troubleshooting
-
-*   **App Crashes**: Check logcat for UID mismatches or permission errors.
-*   **Installation Failures**: Verify potential architecture mismatches or storage permissions.
-*   **Android 15**: Ensure you are using the latest build which handles stricter security policies.
-
-## Credits
-
-*   **Main Developer**: ALEX502
-*   **Original Framework**: VirtualApp, VirtualAPK
-*   **Native Hooks**: Dobby, xDL
-*   **Reflection**: BlackReflection, FreeReflection
-
-## License
-
-Copyright 2022 BlackBox
-
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-   http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
+Dibangun di atas mesin virtual **BlackBox (`Bcore`)** (ALEX502 / niunaijun), Dobby, xDL, dan BlackReflection.  
+Lihat [LICENSE](LICENSE) untuk informasi lisensi Apache 2.0.
