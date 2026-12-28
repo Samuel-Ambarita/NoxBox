@@ -255,16 +255,16 @@ class NoxVaultEngine(
      */
     private fun wipeCloneAppData(packageName: String, userId: Int) {
         val prefsDir = virtualPrefsDirProvider(packageName, userId)
-        val appDataDir = prefsDir.parentFile ?: return
-        if (!appDataDir.exists()) return
-
-        listOf("shared_prefs", "files", "databases", "no_backup", "cache", "code_cache").forEach { sub ->
-            val dir = File(appDataDir, sub)
-            if (dir.exists()) dir.deleteRecursively()
-        }
-        appDataDir.listFiles()?.forEach { f ->
-            if (f.isDirectory && f.name.startsWith("app_webview")) {
-                f.deleteRecursively()
+        val appDataDir = prefsDir.parentFile
+        if (appDataDir != null && appDataDir.exists()) {
+            listOf("shared_prefs", "files", "databases", "no_backup", "cache", "code_cache").forEach { sub ->
+                val dir = File(appDataDir, sub)
+                if (dir.exists()) dir.deleteRecursively()
+            }
+            appDataDir.listFiles()?.forEach { f ->
+                if (f.isDirectory && f.name.startsWith("app_webview")) {
+                    f.deleteRecursively()
+                }
             }
         }
         prefsDir.mkdirs()
@@ -757,6 +757,7 @@ class NoxVaultEngine(
                     continue
                 }
                 val out = File(prefsDir, entryName)
+                out.parentFile?.mkdirs()
                 val rawBytes = zis.readBytes()
                 val finalBytes = if (mode == AccountMode.TOKEN && entryName in TOKEN_FILES) {
                     stripScidKeysFromStorageXml(rawBytes)
