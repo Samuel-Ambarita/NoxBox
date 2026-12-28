@@ -77,6 +77,7 @@ fun NoxBoxScreen(
     var deleteConfirmEntries by remember { mutableStateOf<List<VaultEntry>>(emptyList()) }
     var editCloneTarget by remember { mutableStateOf<CloneProfile?>(null) }
     var deleteCloneTarget by remember { mutableStateOf<CloneProfile?>(null) }
+    var recoveryInfoTarget by remember { mutableStateOf<VaultEntry?>(null) }
 
     fun refreshAll() {
         engine.syncTagsFromActiveClones(selectedGame)
@@ -794,6 +795,14 @@ fun NoxBoxScreen(
                     )
                 }
                 ListItem(
+                    headlineContent = { Text("Info Perangkat & Pemulihan") },
+                    leadingContent = { Icon(Icons.Default.Info, contentDescription = null) },
+                    modifier = Modifier.combinedClickable(onClick = {
+                        recoveryInfoTarget = entry
+                        actionTarget = null
+                    })
+                )
+                ListItem(
                     headlineContent = { Text("Rename / Edit Tagar & Catatan") },
                     leadingContent = { Icon(Icons.Default.Edit, contentDescription = null) },
                     modifier = Modifier.combinedClickable(onClick = {
@@ -1214,6 +1223,34 @@ fun NoxBoxScreen(
                 }) { Text("Simpan") }
             },
             dismissButton = { TextButton(onClick = { editTarget = null }) { Text("Batal") } }
+        )
+    }
+
+    recoveryInfoTarget?.let { entry ->
+        val fullInfo = buildString {
+            appendLine("Akun: ${entry.name}")
+            if (entry.playerTag.isNotBlank()) appendLine("Tagar: ${entry.playerTag}")
+            if (entry.recoverySummary.isNotBlank()) {
+                appendLine(entry.recoverySummary)
+            } else {
+                appendLine("Belum ada data perangkat terekam (akun lama sebelum fitur ini).")
+            }
+        }.trim()
+        AlertDialog(
+            onDismissRequest = { recoveryInfoTarget = null },
+            title = { Text("Info Perangkat & Pemulihan") },
+            text = { Text(fullInfo, style = MaterialTheme.typography.bodyMedium) },
+            confirmButton = {
+                TextButton(onClick = {
+                    val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cb.setPrimaryClip(ClipData.newPlainText("Info Pemulihan Akun", fullInfo))
+                    Toast.makeText(context, "Info pemulihan disalin", Toast.LENGTH_SHORT).show()
+                    recoveryInfoTarget = null
+                }) { Text("Salin Info") }
+            },
+            dismissButton = {
+                TextButton(onClick = { recoveryInfoTarget = null }) { Text("Tutup") }
+            }
         )
     }
 

@@ -19,6 +19,7 @@ import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -108,7 +109,8 @@ class NoxVaultEngine(
         val isEncrypted: Boolean = true,
         val activeOnCloneIds: List<Int> = emptyList(),
         val childCount: Int = 0,
-        val lastPlayedAt: Long = 0L
+        val lastPlayedAt: Long = 0L,
+        val recoverySummary: String = ""
     )
 
     data class VaultStats(
@@ -514,6 +516,7 @@ class NoxVaultEngine(
         val targetDir = resolveSafeDir(game, mode, folderRelPath)
         val outFile = File(targetDir, "$cleanName.nxb")
 
+        val recoveryInfo = buildDeviceRecoveryJson()
         val wrapperJson = JSONObject().apply {
             put("name", effectiveName)
             put("tag", resolvedTag)
@@ -522,6 +525,7 @@ class NoxVaultEngine(
             put("encrypted", useEncryption)
             put("payload", storedPayload)
             put("updatedAt", System.currentTimeMillis())
+            put("recoveryInfo", recoveryInfo)
         }
         outFile.writeText(wrapperJson.toString(2))
 
@@ -538,7 +542,8 @@ class NoxVaultEngine(
             relativePath = relPath,
             playerTag = resolvedTag,
             note = note.trim(),
-            accountType = accountType
+            accountType = accountType,
+            recoverySummary = formatRecoverySummary(recoveryInfo)
         )
     }
 
@@ -1097,6 +1102,7 @@ class NoxVaultEngine(
         val json = JSONObject(file.readText())
         val name = json.optString("name", file.nameWithoutExtension)
         val activeIds = clones.filter { it.activeAccountName == name }.map { it.userId }
+        val recoveryObj = json.optJSONObject("recoveryInfo")
         VaultEntry(
             name = name,
             isDirectory = false,
@@ -1107,7 +1113,8 @@ class NoxVaultEngine(
             accountType = json.optString("type", ""),
             isEncrypted = json.optBoolean("encrypted", true),
             activeOnCloneIds = activeIds,
-            lastPlayedAt = json.optLong("lastPlayedAt", 0L)
+            lastPlayedAt = json.optLong("lastPlayedAt", 0L),
+            recoverySummary = if (recoveryObj != null) formatRecoverySummary(recoveryObj) else ""
         )
     }.getOrNull()
 
@@ -1152,6 +1159,37 @@ class NoxVaultEngine(
         require(file.path.startsWith(root.canonicalPath)) { "Path tidak valid." }
         return file
     }
+
+    private fun buildDeviceRecoveryJson(): JSONObject {
+        val now = SimpleDateFormat("yyyy-MM-dd HH:mm:ss z", Locale.US).format(Date())
+        val device = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+        val os = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
+        val tz = TimeZone.getDefault().id
+        val locale = Locale.getDefault()
+        val country = runCatching {
+            val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? android.telephony.TelephonyManager
+            val iso = tm?.networkCountryIso?.takeIf { it.isNotBlank() }
+                ?: tm?.simCountryIso?.takeIf { it.isNotBlank() }
+            if (iso != null) Locale("", iso.uppercase(Locale.US)).displayCountry
+            else locale.displayCountry
+        }.getOrDefault(locale.displayCountry)
+
+        return JSONObject().apply {
+            put("recordedAt", now)
+            put("device", device)
+            put("os", os)
+            put("country", country.ifBlank { locale.country })
+            put("timezone", tz)
+            put("locale", locale.toString())
+        }
+    }
+
+    private fun formatRecoverySummary(obj: JSONObject): String = listOf(
+        "Tanggal Rekam: ${obj.optString("recordedAt", "-")}",
+        "Perangkat: ${obj.optString("device", "-")}",
+        "OS: ${obj.optString("os", "-")}",
+        "Negara/Lokasi: ${obj.optString("country", "-")} (${obj.optString("timezone", "-")})"
+    ).joinToString("\n")
 
     private fun buildRelPath(parent: String, child: String): String =
         if (parent.isBlank()) child else "$parent/$child"
